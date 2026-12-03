@@ -410,6 +410,7 @@
 %define AR_FLAGS_OFF                    0x00000000  ; per-rank 64B cache-line flags (r * 64)
 %define AR_ARGMAX_OFF                   0x00000200  ; per-rank 64B cache-line (f32 val, u32 gid) in sysmem
 %define AR_LOGITS_OFF                   0x00001000  ; 1 MiB gathered FP32 logits in sysmem
+%define AR_PREFILL_FLAGS_OFF            0x00180000  ; 16 KiB per-CTA per-rank 64B flags (32*8*64)
 %define AR_SLOT0_OFF                    0x00200000  ; 6 MiB double-buffer slot 0
 %define AR_SLOT1_OFF                    0x00800000  ; 6 MiB double-buffer slot 1
 %define AR_SLOT_BYTES                   0x00600000  ; 6 MiB per slot

@@ -1553,8 +1553,8 @@ KERNEL %1
     S_BRA               .q5gen_rank_lp, PRED_P0, CTRL_ALU(5)
 
 .q5dn_reduce:
-%if %2 == 1
-    ; Fused shared-expert down projection (K=512 Q8_PLANAR) + sigmoid(*ssroute) + add_res
+%if %2 >= 1
+    ; Fused shared-expert down projection (K=512 Q8_PLANAR) + sigmoid(*ssroute) (+ add_res when %2 == 1)
     ; Live: R0=lane, R1=row, R2=MAGIC_B0, R4=MAGIC_B1, R37=routed_acc (batch==1)
     S_MOV_I             R5, 0x80808080, CTRL_ALU(1)
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(1)
@@ -1595,14 +1595,18 @@ KERNEL %1
     S_MOV_C0            R14, 0x1b0, CTRL_ALU(1)         ; ssroute_va
     S_MOV_C0            R15, 0x1b4, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R6, R1, 4, R6, CTRL_ALU(6)
+%if %2 == 1
     S_LDG_E             R20, R6, 0, CTRL_WR(1, 1)       ; sx[row]
+%endif
     S_LDG_E             R16, R14, 0, CTRL_WR(2, 4)      ; *ssroute
     S_FMUL_I            R16, R16, F32_NEG_LOG2E, CTRL_WAIT(4, 6)
     S_MUFU              MUFU_EX2, R16, R16, CTRL_WR(2, 4)
     S_FADD_I            R16, R16, F32_ONE, CTRL_WAIT(4, 6)
     S_MUFU              MUFU_RCP, R16, R16, CTRL_WR(2, 4)
     S_FMUL_R            R29, R29, R16, CTRL_WAIT(4, 6)
+%if %2 == 1
     S_FADD_R            R37, R37, R20, CTRL_WAIT(2, 6)
+%endif
     S_FADD_R            R37, R29, R37, CTRL_ALU(6)
     S_STG_E             R6, 0, R37, CTRL_ALU(6)
     FINISH
@@ -1635,6 +1639,7 @@ KERNEL %1
 MOE_DOWN_Q5K_BODY k_moe_down_q5k_accum, 0
 %ifdef GA100_FUSE_DECODE
 MOE_DOWN_Q5K_BODY k_moe_down_q5k_shared512, 1
+MOE_DOWN_Q5K_BODY k_moe_down_q5k_shared512_tp, 2
 %endif
 
 ; ============================================================================

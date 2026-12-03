@@ -6,6 +6,7 @@ extern gpu_init,gpu_init_multi,gpu_set_rank,gpu_enable_p2p
 extern gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
 extern g_ar_cpu,g_ar_va,g_ar_sys_va,g_ar_p2p_active
 extern k_allreduce_f32_sm80,k_moe_slice_slots_sm80,k_moe_scatter_sum_sm80,k_argmax_p2_tp_sm80
+extern k_allreduce_prefill_sm80,k_allreduce_norm_quant256_sm80,k_moe_gate_up_dp4a_topk_tp,k_gemv_q8_dp4a_k512
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
 extern write_f64_2dp,parse_f32,exp_f64
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
@@ -32,7 +33,7 @@ extern k_shared_gu_q8_dp4a
 extern k_router_rank256,k_router_gemv2048
 %ifdef GA100_FUSE_DECODE
 extern k_rmsnorm_swiglu_heads_q8,k_attn_gate_256_half_q8
-extern k_router_shared_gu_2048,k_moe_gate_up_dp4a_topk,k_moe_down_q5k_shared512
+extern k_router_shared_gu_2048,k_moe_gate_up_dp4a_topk,k_moe_down_q5k_shared512,k_moe_down_q5k_shared512_tp
 %endif
 extern k_gemv_q8_dp4a,k_norm_quant256
 extern k_qk_norm_rope_kv_half,k_attn_gate_128_half,k_attn_gate_256_half,k_attn_gate_256_prefill_half
@@ -47,7 +48,7 @@ extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_grou
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 section .rodata
-usage: db 'qwen35 -m MODEL (--gpu N | --gpus A,B,... [--p2p]) [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
+usage: db 'qwen35 -m MODEL (--gpu N | --gpus A,B,... [--p2p] [--ar-bf16]) [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
@@ -67,6 +68,8 @@ serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
 gpus_opt: db '--gpus',0
 p2p_opt: db '--p2p',0
+ar_fp16_opt: db '--ar-fp16',0
+ar_bf16_opt: db '--ar-bf16',0
 inspect_opt: db '--inspect',0
 upload_opt: db '--upload',0
 uploaded: db 'VRAM upload complete',10,0
@@ -95,6 +98,7 @@ tp_count: resd 1
 tp_shift: resd 1
 cur_rank: resd 1
 want_p2p: resb 1
+ar_fp16: resb 1
 kv_half: resb 1
 use_imma: resb 1
 first_id: resd 1
@@ -111,6 +115,7 @@ _start:
     mov dword [tp_shift],0
     mov dword [cur_rank],0
     mov byte [want_p2p],0
+    mov byte [ar_fp16],0
     mov qword [max_seq],4096
     mov qword [gen_count],32
     mov qword [prompt_text],prompt_default
@@ -145,6 +150,8 @@ _start:
     OPTION gpu_opt,.gpu
     OPTION gpus_opt,.gpus
     OPTION p2p_opt,.p2p
+    OPTION ar_fp16_opt,.ar_fp16
+    OPTION ar_bf16_opt,.ar_fp16
     OPTION inspect_opt,.inspect
     OPTION upload_opt,.upload
     OPTION token_opt,.token
@@ -277,6 +284,9 @@ _start:
     jmp .options
 .p2p:
     mov byte [want_p2p],1
+    jmp .options
+.ar_fp16:
+    mov byte [ar_fp16],1
     jmp .options
 .gpus:
     call next_option

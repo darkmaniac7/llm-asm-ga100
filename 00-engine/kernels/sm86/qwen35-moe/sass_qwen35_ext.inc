@@ -203,3 +203,10 @@
     S_EXIT PRED_PT,CTRL_ALU(5)
     S_END_KERNEL
 %endmacro
+
+; S_WARPSYNC_ALL [ctrl] - SM70+ Independent Thread Scheduling full-warp reconvergence (WARPSYNC 0xffffffff)
+; Verified via nvcc -arch=sm_80 / nvdisasm -hex: lo=0xffffffff00007948, hi=0x0000000003800000 | ctrl
+%macro S_WARPSYNC_ALL 0-1 CTRL_ALU(5)
+    dq 0xffffffff00007948
+    dq (0x0000000003800000 | (%1))
+%endmacro

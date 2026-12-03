@@ -61,15 +61,17 @@ _start:
 .arg_lp:
     test    r15, r15
     jz      .args_done
-    mov     rdi, [r14]
+    mov     r13, [r14]
     add     r14, 8
     dec     r15
 
+    mov     rdi, r13
     lea     rsi, [arg_gpus]
     call    str_eq
     test    eax, eax
     jnz     .parse_gpus
 
+    mov     rdi, r13
     lea     rsi, [arg_p2p]
     call    str_eq
     test    eax, eax
@@ -485,7 +487,7 @@ sass_smoke_tp_sm80:
     S_LDG_E_STRONG_SYS  R23, R20, 0, CTRL_WR_RD_WAIT(2, 3, 0, 4)
     S_IMAD_WIDE_U32_I   R20, R24, SMOKE_BYTES, R20, CTRL_WAIT(8, 1) ; wait rd bar 3
     S_IADD3_I           R22, R22, 1, RZ, CTRL_ALU(6)
-    S_ISETP_U32_R       CMP_LT, P1, R22, R7, CTRL_ALU(1)
+    S_ISETP_U32_R       CMP_LT, P1, R22, R7, CTRL_YLD(13)
     S_FADD_R            R14, R14, R23, CTRL_WAIT(4, 6)  ; wait data bar 2
     S_BRA               .sum_p, PRED_P1, CTRL_ALU(5)
 

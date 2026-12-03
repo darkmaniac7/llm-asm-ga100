@@ -76,6 +76,8 @@ active_sids: resq 1
 active_sprob: resq 1
 active_topk: resq 1
 lm_head_tied: resb 1
+attn_norm_fused: resb 1
+final_norm_fused: resb 1
 alignb 8
 lm_head_copy: resb tensor_size
 route_deferred: resd 1
@@ -1187,6 +1189,7 @@ emit_vec_add:
 
 ; GPU-side multi-rank FP32 AllReduce (+ optional residual add into dst):
 ; RDI = src_va (local partial), RSI = dst_va (output/residual), EDX = add_res (0/1).
+; Uses multi-CTA pipelined k_allreduce_prefill_sm80 for batch > 1 (dim % 2048 == 0).
 emit_allreduce:
     mov qword [imma_input],0
     mov qword [decode_q_input],0
@@ -1197,6 +1200,58 @@ emit_allreduce:
     mov rcx,[rcx+rax*8]
     mov [args+0x10],rcx
     ARG64_AT 0x18,[ar_seq_va]
+    cmp qword [batch],1
+    jbe .ar_single
+    test dword [dim],2047
+    jnz .ar_single
+    mov r8d,[batch]
+    mov r9d,32
+    cmp r8d,r9d
+    cmova r8d,r9d                   ; r8d = N_CTA = min(32, batch)
+    mov ecx,r8d
+    imul ecx,[tp_count]
+    imul ecx,[dim]
+    shl ecx,2
+    mov eax,AR_SLOT_BYTES
+    push rdx
+    xor edx,edx
+    div ecx
+    pop rdx
+    test eax,eax
+    jz .ar_single                   ; fallback if chunk_toks == 0
+    imul eax,[dim]
+    mov [args+0x2c],eax             ; chunk_floats = chunk_toks * dim
+    mov ecx,eax
+    imul ecx,[tp_count]
+    shl ecx,2
+    mov [args+0x30],ecx             ; cta_slot_stride = tp * chunk_floats * 4
+    mov eax,[dim]
+    mov [args+0x20],eax             ; dim
+    mov eax,[batch]
+    cmp eax,32
+    ja .arp_gt32
+    mov dword [args+0x24],1         ; q_toks = 1
+    mov dword [args+0x28],0         ; r_toks = 0
+    jmp .arp_go
+.arp_gt32:
+    mov ecx,eax
+    shr eax,5
+    and ecx,31
+    mov [args+0x24],eax             ; q_toks = batch >> 5
+    mov [args+0x28],ecx             ; r_toks = batch & 31
+.arp_go:
+    mov eax,[cur_rank]
+    mov [args+0x34],eax             ; rank
+    mov eax,[tp_count]
+    mov [args+0x38],eax             ; tp
+    mov [args+0x3c],edx             ; add_res
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_allreduce_prefill_sm80,r8,256,56,1024
+    mov eax,[batch]
+    mov [grid_y],eax
+    ret
+.ar_single:
     mov r8,[batch]
     imul r8,[dim]
     mov [args+0x20],r8d             ; total_floats = batch * dim
@@ -1216,9 +1271,55 @@ emit_allreduce:
     mov [args+0x30],edx             ; add_res
     mov dword [grid_y],1
     mov dword [grid_z],1
-    OP_EX k_allreduce_f32_sm80,1,256,40,1024
+    OP_EX k_allreduce_f32_sm80,1,256,48,1024
     mov eax,[batch]
     mov [grid_y],eax
+    ret
+
+; Fused 1-shot Decode AllReduce (dim == 2048) + Residual into sx + RMSNorm + Q8_1 Quant!
+; RDI = src_va (sdn or srouted), RSI = norm_w_tensor (or 0), RDX = out_norm_va (sx_norm or snorm).
+emit_allreduce_fused_norm:
+    mov qword [imma_input],0
+    mov qword [decode_q_input],0
+    mov [args+0x00],rdi             ; src_va
+    mov rax,[sx]
+    mov [args+0x08],rax             ; sx_va
+    mov eax,[cur_rank]
+    lea rcx,[g_ar_va]
+    mov rcx,[rcx+rax*8]
+    mov [args+0x10],rcx             ; ar_va
+    ARG64_AT 0x18,[ar_seq_va]       ; ar_seq_va
+    xor eax,eax
+    test rsi,rsi
+    jz .afn_w_ok
+    mov rax,[rsi+tensor.offset]
+    add rax,[weights]
+.afn_w_ok:
+    mov [args+0x20],rax             ; norm_w_va
+    mov [args+0x28],rdx             ; out_norm_va
+    xor eax,eax
+    xor ecx,ecx
+    cmp byte [use_imma],0
+    je .afn_q_ok
+    test rsi,rsi
+    jz .afn_q_ok
+    mov rax,[imma_q]
+    mov rcx,[imma_sc]
+    mov [decode_q_input],rdx        ; next projection reuses imma_q/imma_sc!
+.afn_q_ok:
+    mov [args+0x30],rax             ; imma_q_va
+    mov [args+0x38],rcx             ; imma_sc_va
+    mov eax,[cur_rank]
+    mov [args+0x40],eax             ; rank
+    mov eax,[tp_count]
+    mov [args+0x44],eax             ; tp
+    mov eax,[epsilon]
+    mov [args+0x48],eax             ; eps
+    movzx eax,byte [ar_fp16]
+    mov [args+0x4c],eax             ; ar_fp16
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_allreduce_norm_quant256_sm80,1,256,64,1024
     ret
 
 ; Fast single-matrix GEMV dispatcher:
@@ -1654,6 +1755,8 @@ emit_forward_layers:
     mov r15,rdi                     ; ids_va (state_va or token_ids_va)
     mov qword [imma_input],0
     mov qword [decode_q_input],0
+    mov byte [attn_norm_fused],0
+    mov byte [final_norm_fused],0
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -1699,12 +1802,18 @@ emit_forward_layers:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
-    ; Attention RMSNorm: sx -> sx_norm
+    ; Attention RMSNorm: sx -> sx_norm (skipped when fused into prev layer AllReduce #2!)
+    cmp byte [attn_norm_fused],0
+    je .layer_an
+    mov byte [attn_norm_fused],0
+    jmp .layer_an_done
+.layer_an:
     mov rdi,[sx]
     mov rsi,[r13+AN]
     mov rdx,[sx_norm]
     mov rcx,[batch]
     call emit_rmsnorm
+.layer_an_done:
 
     cmp qword [r13+QKV],0
     je .attention
@@ -1954,6 +2063,16 @@ emit_forward_layers:
     call emit_fast_gemv
     cmp dword [tp_count],1
     jbe .ffn
+    cmp qword [batch],1
+    jne .so_ar_plain
+    cmp dword [dim],2048
+    jne .so_ar_plain
+    mov rdi,[sdn]
+    mov rsi,[r13+PN]
+    mov rdx,[sx_norm]
+    call emit_allreduce_fused_norm
+    jmp .ffn_norm_done
+.so_ar_plain:
     mov rdi,[sdn]
     mov rsi,[sx]
     mov edx,1
@@ -2207,6 +2326,16 @@ emit_forward_layers:
     call emit_fast_gemv
     cmp dword [tp_count],1
     jbe .ffn
+    cmp qword [batch],1
+    jne .wo_ar_plain
+    cmp dword [dim],2048
+    jne .wo_ar_plain
+    mov rdi,[sdn]
+    mov rsi,[r13+PN]
+    mov rdx,[sx_norm]
+    call emit_allreduce_fused_norm
+    jmp .ffn_norm_done
+.wo_ar_plain:
     mov rdi,[sdn]
     mov rsi,[sx]
     mov edx,1
@@ -2219,6 +2348,7 @@ emit_forward_layers:
     mov rdx,[sx_norm]
     mov rcx,[batch]
     call emit_rmsnorm
+.ffn_norm_done:
 
     cmp qword [experts],0
     jne .moe
@@ -2431,8 +2561,10 @@ emit_forward_layers:
     ARG32_AT 0x20,[expert_scale]
     mov dword [grid_y],1
     mov dword [grid_z],1
+%ifndef GA100_FUSE_DECODE
     cmp dword [tp_count],1
     ja .router_general
+%endif
     cmp qword [batch],1
     jne .router_general
     cmp qword [experts],256
@@ -2452,7 +2584,11 @@ emit_forward_layers:
     cmp dword [rax+tensor.type],12
     jne .router_general
 %ifdef GA100_FUSE_DECODE
-    mov dword [route_deferred],2
+    mov eax,2
+    mov ecx,3
+    cmp dword [tp_count],1
+    cmova eax,ecx
+    mov [route_deferred],eax
     jmp .moe_gu
 %else
     mov dword [route_deferred],1
@@ -2482,6 +2618,10 @@ emit_forward_layers:
     mov [active_topk],rax
     cmp dword [tp_count],1
     jbe .moe_slots_ready
+%ifdef GA100_FUSE_DECODE
+    cmp dword [route_deferred],3
+    je .moe_tp_deferred
+%endif
     ; Slot-parallel MoE compaction: select ONLY slots s % TP == cur_rank
     ARG64_AT 0x00,[sids]
     ARG64_AT 0x08,[sprob]
@@ -2496,9 +2636,11 @@ emit_forward_layers:
     ARG32_AT 0x30,[cur_rank]
     mov dword [grid_y],1
     mov dword [grid_z],1
-    lea rsi,[rax+127]
-    shr rsi,7
-    OP_EX k_moe_slice_slots_sm80,rsi,128,24,1024
+    mov esi,[args+0x20]
+    add esi,127
+    shr esi,7
+    OP_EX k_moe_slice_slots_sm80,rsi,128,32,1024
+.moe_tp_deferred:
     mov rax,[sids_tp]
     mov [active_sids],rax
     mov rax,[sprob_tp]
@@ -2711,9 +2853,19 @@ emit_forward_layers:
     mov edi,k_moe_gate_up_dp4a_softmax
 %ifdef GA100_FUSE_DECODE
     cmp dword [route_deferred],2
-    jne .emit_quant_gu
+    jne .chk_tp_topk
     ARG64_AT 0x50,[sroute]
     mov edi,k_moe_gate_up_dp4a_topk
+    jmp .emit_quant_gu
+.chk_tp_topk:
+    cmp dword [route_deferred],3
+    jne .emit_quant_gu
+    ARG64_AT 0x40,[sprob_tp]
+    ARG64_AT 0x50,[sroute]
+    ARG32_AT 0x58,[tp_count]
+    ARG32_AT 0x5c,[cur_rank]
+    ARG32_AT 0x60,[tp_shift]
+    mov edi,k_moe_gate_up_dp4a_topk_tp
 %endif
 .emit_quant_gu:
     OP_EX edi,rsi,128,56,1024
@@ -2812,7 +2964,10 @@ emit_forward_layers:
     cmove edi,eax
 %ifdef GA100_FUSE_DECODE
     cmp dword [tp_count],1
-    ja .dn_not_shared
+    jbe .dn_sh_rank_ok
+    cmp dword [cur_rank],0
+    jne .dn_not_shared
+.dn_sh_rank_ok:
     cmp edi,k_moe_down_q5k_accum
     jne .dn_not_shared
     cmp qword [batch],1
@@ -2831,8 +2986,13 @@ emit_forward_layers:
     mov [args+0x40],rax             ; w_sd_imma (c0[0x1a0])
     ARG64_AT 0x48,[sgate]           ; sgate_va  (c0[0x1a8])
     ARG64_AT 0x50,[ssroute]         ; ssroute   (c0[0x1b0])
+    cmp dword [tp_count],1
+    ja .dn_sh_tp
     OP_EX k_moe_down_q5k_shared512,rsi,128,64,1024
     jmp .next_layer
+.dn_sh_tp:
+    OP_EX k_moe_down_q5k_shared512_tp,rsi,128,72,1024
+    jmp .moe_allreduce
 .dn_not_shared:
 %endif
     OP_EX edi,rsi,128,64,1024
@@ -2964,6 +3124,27 @@ emit_forward_layers:
 .moe_allreduce:
     cmp dword [tp_count],1
     jbe .next_layer
+    cmp qword [batch],1
+    jne .moe_ar_plain
+    cmp dword [dim],2048
+    jne .moe_ar_plain
+    lea rax,[r12+1]
+    cmp rax,[nlayer]
+    jae .moe_ar_final
+    mov rdi,[srouted]
+    mov rsi,[r13+320+AN]
+    mov rdx,[sx_norm]
+    call emit_allreduce_fused_norm
+    mov byte [attn_norm_fused],1
+    jmp .next_layer
+.moe_ar_final:
+    mov rdi,[srouted]
+    mov rsi,[final_norm]
+    mov rdx,[snorm]
+    call emit_allreduce_fused_norm
+    mov byte [final_norm_fused],1
+    jmp .next_layer
+.moe_ar_plain:
     mov rdi,[srouted]
     mov rsi,[sx]
     mov edx,1
@@ -2992,11 +3173,17 @@ emit_project_head:
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov qword [imma_input],0
+    cmp byte [final_norm_fused],0
+    je .eph_norm
+    mov byte [final_norm_fused],0
+    jmp .eph_head
+.eph_norm:
     mov qword [decode_q_input],0
     mov rsi,[final_norm]
     mov rdx,[snorm]
     mov ecx,1
     call emit_rmsnorm
+.eph_head:
     mov rdi,[lm_head]
     mov rsi,[snorm]
     mov rdx,[logits]
@@ -3348,6 +3535,7 @@ run_head_tp:
     push rbx
     push r12
     mov r12d,edi
+    mov byte [final_norm_fused],0
     xor ebx,ebx
 .rh_lp:
     cmp ebx,[tp_count]

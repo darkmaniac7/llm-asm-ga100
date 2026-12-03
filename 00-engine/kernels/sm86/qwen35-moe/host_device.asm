@@ -522,11 +522,13 @@ device_init:
     call alloc_checked
     mov [ar_seq_va],rax
     mov rdi,[stage]
-    mov qword [rdi],0
+    xor eax,eax
+    mov ecx,32
+    rep stosq
     sfence
     mov rdi,[ar_seq_va]
     mov rsi,[stage]
-    mov edx,64
+    mov edx,256
     call gpu_dma_copy
     call upload_rank_weights
     inc ebx
