@@ -1195,67 +1195,145 @@ emit_allreduce:
     mov qword [decode_q_input],0
     mov [args+0x00],rdi
     mov [args+0x08],rsi
-    mov eax,[cur_rank]
-    lea rcx,[g_ar_va]
-    mov rcx,[rcx+rax*8]
-    mov [args+0x10],rcx
-    ARG64_AT 0x18,[ar_seq_va]
     cmp qword [batch],1
     jbe .ar_single
     test dword [dim],2047
     jnz .ar_single
+    mov eax,[tp_count]
+    cmp eax,2
+    je .ar_fast_tp
+    cmp eax,4
+    je .ar_fast_tp
+    cmp eax,8
+    jne .ar_single
+.ar_fast_tp:
     mov r8d,[batch]
-    mov r9d,32
+    mov r9d,64
     cmp r8d,r9d
-    cmova r8d,r9d                   ; r8d = N_CTA = min(32, batch)
-    mov ecx,r8d
-    imul ecx,[tp_count]
-    imul ecx,[dim]
-    shl ecx,2
-    mov eax,AR_SLOT_BYTES
+    cmova r8d,r9d                   ; r8d = N_CTA = min(64, batch)
+    movzx r10d,byte [ar_fp16]       ; r10d = ar_bf16 (0=FP32 4B, 1=BF16 2B)
+    mov ecx,2
+    sub ecx,r10d                    ; ecx = elem_shift (2 for FP32, 1 for BF16)
+
+    cmp dword [g_ar_p2p_active],0
+    jne .ar_prefill_p2p
+
+    ; === Dual-NUMA 64 MiB Coherent Sysmem Hierarchical Prefill ===
+    mov eax,r8d
+    imul eax,[dim]
+    shl eax,cl
+    mov r11d,eax
+    mov eax,0x00500000              ; 5 MiB (guarantees up <= 20M AND red/fin <= 5M!)
     push rdx
     xor edx,edx
-    div ecx
+    div r11d
     pop rdx
     test eax,eax
-    jz .ar_single                   ; fallback if chunk_toks == 0
+    jz .ar_single
     imul eax,[dim]
-    mov [args+0x2c],eax             ; chunk_floats = chunk_toks * dim
-    mov ecx,eax
-    imul ecx,[tp_count]
-    shl ecx,2
-    mov [args+0x30],ecx             ; cta_slot_stride = tp * chunk_floats * 4
-    mov eax,[dim]
-    mov [args+0x20],eax             ; dim
-    mov eax,[batch]
-    cmp eax,32
-    ja .arp_gt32
-    mov dword [args+0x24],1         ; q_toks = 1
-    mov dword [args+0x28],0         ; r_toks = 0
-    jmp .arp_go
-.arp_gt32:
-    mov ecx,eax
-    shr eax,5
-    and ecx,31
-    mov [args+0x24],eax             ; q_toks = batch >> 5
-    mov [args+0x28],ecx             ; r_toks = batch & 31
-.arp_go:
-    mov eax,[cur_rank]
-    mov [args+0x34],eax             ; rank
+    mov [args+0x34],eax             ; c0[0x194] chunk_floats
+    mov r11d,eax
+    shl r11d,cl                     ; chunk_wire_bytes
+    mov [args+0x3c],r11d            ; c0[0x19c] cta_fin_stride
     mov eax,[tp_count]
-    mov [args+0x38],eax             ; tp
-    mov [args+0x3c],edx             ; add_res
+    cmp eax,4
+    jbe .hier_ltp_ok
+    mov eax,4
+.hier_ltp_ok:
+    imul eax,r11d
+    mov [args+0x38],eax             ; c0[0x198] cta_up_stride = local_tp * chunk_wire_bytes
+    mov rax,[g_ar_sys_s0]
+    mov [args+0x10],rax             ; c0[0x170] ar_s0_va
+    mov rax,[g_ar_sys_s1]
+    mov [args+0x18],rax             ; c0[0x178] ar_s1_va
+    ARG64_AT 0x20,[ar_seq_va]       ; c0[0x180] ar_seq_va
+    mov eax,[dim]
+    mov [args+0x28],eax             ; c0[0x188] dim
+    mov eax,[batch]
+    cmp eax,64
+    ja .hier_gt64
+    mov dword [args+0x2c],1         ; c0[0x18c] q_toks
+    mov dword [args+0x30],0         ; c0[0x190] r_toks
+    jmp .hier_go
+.hier_gt64:
+    mov r11d,eax
+    shr eax,6
+    and r11d,63
+    mov [args+0x2c],eax
+    mov [args+0x30],r11d
+.hier_go:
+    mov eax,[cur_rank]
+    mov [args+0x40],eax             ; c0[0x1a0] rank
+    mov eax,[tp_count]
+    mov [args+0x44],eax             ; c0[0x1a4] tp
+    mov [args+0x48],edx             ; c0[0x1a8] add_res
+    mov [args+0x4c],r10d            ; c0[0x1ac] ar_bf16
     mov dword [grid_y],1
     mov dword [grid_z],1
-    OP_EX k_allreduce_prefill_sm80,r8,256,56,1024
+    OP_EX k_allreduce_prefill_hier_sm80,r8,256,64,1024
     mov eax,[batch]
     mov [grid_y],eax
     ret
+
+.ar_prefill_p2p:
+    ; === Push-Only Full BAR1 P2P Mesh Prefill ===
+    mov eax,r8d
+    imul eax,[dim]
+    shl eax,cl
+    mov r11d,eax
+    mov eax,0x00400000              ; 4 MiB (guarantees fin <= 4M AND up <= 10M!)
+    push rdx
+    xor edx,edx
+    div r11d
+    pop rdx
+    test eax,eax
+    jz .ar_single
+    imul eax,[dim]
+    mov [args+0x2c],eax             ; c0[0x18c] chunk_floats
+    mov r11d,eax
+    shl r11d,cl                     ; chunk_wire_bytes
+    mov [args+0x34],r11d            ; c0[0x194] cta_fin_stride
+    mov eax,[tp_count]
+    imul eax,r11d
+    mov [args+0x30],eax             ; c0[0x190] cta_up_stride = tp * chunk_wire_bytes
+    mov rax,[g_ar_p2p_va]
+    mov [args+0x10],rax             ; c0[0x170] p2p_base
+    ARG64_AT 0x18,[ar_seq_va]       ; c0[0x178] ar_seq_va
+    mov eax,[dim]
+    mov [args+0x20],eax             ; c0[0x180] dim
+    mov eax,[batch]
+    cmp eax,64
+    ja .p2pp_gt64
+    mov dword [args+0x24],1         ; c0[0x184] q_toks
+    mov dword [args+0x28],0         ; c0[0x188] r_toks
+    jmp .p2pp_go
+.p2pp_gt64:
+    mov r11d,eax
+    shr eax,6
+    and r11d,63
+    mov [args+0x24],eax
+    mov [args+0x28],r11d
+.p2pp_go:
+    mov eax,[cur_rank]
+    mov [args+0x38],eax             ; c0[0x198] rank
+    mov eax,[tp_count]
+    mov [args+0x3c],eax             ; c0[0x19c] tp
+    mov [args+0x40],edx             ; c0[0x1a0] add_res
+    mov [args+0x44],r10d            ; c0[0x1a4] ar_bf16
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_allreduce_prefill_p2p_sm80,r8,256,64,1024
+    mov eax,[batch]
+    mov [grid_y],eax
+    ret
+
 .ar_single:
+    mov rax,[g_ar_sys_s0]
+    mov [args+0x10],rax
+    ARG64_AT 0x18,[ar_seq_va]
     mov r8,[batch]
     imul r8,[dim]
     mov [args+0x20],r8d             ; total_floats = batch * dim
-    ; chunk_floats = ((AR_SLOT_BYTES / 4) / tp_count) & ~1023
     mov eax,(AR_SLOT_BYTES >> 2)
     mov ecx,[tp_count]
     push rdx
@@ -1284,10 +1362,14 @@ emit_allreduce_fused_norm:
     mov [args+0x00],rdi             ; src_va
     mov rax,[sx]
     mov [args+0x08],rax             ; sx_va
-    mov eax,[cur_rank]
-    lea rcx,[g_ar_va]
-    mov rcx,[rcx+rax*8]
-    mov [args+0x10],rcx             ; ar_va
+    mov rcx,[g_ar_sys_s0]
+    cmp dword [g_ar_p2p_active],0
+    je .efn_sys
+    mov rcx,[g_ar_p2p_va]
+.efn_sys:
+    mov [args+0x10],rcx             ; ar_s0_va (or p2p_base)
+    mov rax,[g_ar_sys_s1]
+    mov [args+0x50],rax             ; c0[0x1b0] ar_s1_va (Dual-NUMA sysmem)
     ARG64_AT 0x18,[ar_seq_va]       ; ar_seq_va
     xor eax,eax
     test rsi,rsi
@@ -1319,7 +1401,13 @@ emit_allreduce_fused_norm:
     mov [args+0x4c],eax             ; ar_fp16
     mov dword [grid_y],1
     mov dword [grid_z],1
+    cmp dword [g_ar_p2p_active],0
+    jne .efn_p2p_op
     OP_EX k_allreduce_norm_quant256_sm80,1,256,64,1024
+    jmp .efn_op_done
+.efn_p2p_op:
+    OP_EX k_allreduce_norm_quant256_p2p_sm80,1,256,64,1024
+.efn_op_done:
     ret
 
 ; Fast single-matrix GEMV dispatcher:

@@ -16,6 +16,9 @@
 %define SYS_clock_gettime       228
 %define SYS_exit_group          231
 %define SYS_openat              257
+%define SYS_set_mempolicy       238
+%define MPOL_DEFAULT            0
+%define MPOL_BIND               2
 
 %define AT_FDCWD                -100
 %define O_RDONLY                0
@@ -90,6 +93,7 @@
 %define NV2080_CTRL_CMD_GPU_GET_GID_INFO            0x2080014a
 %define NV2080_CTRL_CMD_PERF_BOOST                  0x2080200a
 %define NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE          0x2080130e
+%define NV2080_CTRL_CMD_BUS_GET_PCI_INFO            0x20801801
 %define NVA06C_CTRL_CMD_GPFIFO_SCHEDULE             0xa06c0101
 %define NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN 0xc36f0108
 
@@ -406,14 +410,24 @@
 
 ; --- Multi-GPU / Tensor-Parallel + P2P Constants (verified against open-gpu-kernel-modules 580/615) ---
 %define MAX_TP                          8
-%define AR_BUF_BYTES                    0x01000000  ; 16 MiB shared AllReduce buffer
+%define MAX_P2P_PAIRS                   28          ; C(8,2) all-pairs BAR1 P2P mesh
+%define AR_BUF_BYTES                    0x04000000  ; 64 MiB per-socket coherent sysmem AR buffer
 %define AR_FLAGS_OFF                    0x00000000  ; per-rank 64B cache-line flags (r * 64)
 %define AR_ARGMAX_OFF                   0x00000200  ; per-rank 64B cache-line (f32 val, u32 gid) in sysmem
 %define AR_LOGITS_OFF                   0x00001000  ; 1 MiB gathered FP32 logits in sysmem
-%define AR_PREFILL_FLAGS_OFF            0x00180000  ; 16 KiB per-CTA per-rank 64B flags (32*8*64)
-%define AR_SLOT0_OFF                    0x00200000  ; 6 MiB double-buffer slot 0
-%define AR_SLOT1_OFF                    0x00800000  ; 6 MiB double-buffer slot 1
-%define AR_SLOT_BYTES                   0x00600000  ; 6 MiB per slot
+%define AR_PREFILL_FLAGS_OFF            0x00180000  ; 64 KiB per-CTA flags (64 CTAs * 16 lines * 64B, stride 1024)
+%define AR_SLOT0_OFF                    0x00200000  ; 30 MiB double-buffer slot 0
+%define AR_SLOT1_OFF                    0x02000000  ; 30 MiB double-buffer slot 1
+%define AR_SLOT_BYTES                   0x01E00000  ; 30 MiB per slot (20M up + 5M red + 5M fin)
+%define AR_HIER_RED_OFF                 0x01400000  ; +20 MiB inside 30M slot: 5 MiB socket partial
+%define AR_HIER_FIN_OFF                 0x01900000  ; +25 MiB inside 30M slot: 5 MiB final reduced
+
+; Push-Only BAR1 P2P Mesh (32 MiB contiguous per-rank local HBM2e receive mailbox)
+%define AR_P2P_STRIDE                   0x02000000  ; 32 MiB per rank mailbox
+%define AR_P2P_SLOT0_OFF                0x00200000  ; 14 MiB slot 0 (10M up + 4M fin)
+%define AR_P2P_SLOT1_OFF                0x01000000  ; 14 MiB slot 1 (10M up + 4M fin)
+%define AR_P2P_SLOT_BYTES               0x00E00000  ; 14 MiB per slot
+%define AR_P2P_FIN_OFF                  0x00A00000  ; +10 MiB inside 14M slot: 4 MiB Phase-2 AllGather receive
 
 %define IOCTL_UVM_ENABLE_PEER_ACCESS    0x0000001d  ; UVM_IOCTL_BASE(29)
 %define NV50_P2P                        0x0000503b
