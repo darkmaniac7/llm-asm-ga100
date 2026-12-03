@@ -523,12 +523,12 @@ device_init:
     mov [ar_seq_va],rax
     mov rdi,[stage]
     xor eax,eax
-    mov ecx,32
+    mov ecx,64
     rep stosq
     sfence
     mov rdi,[ar_seq_va]
     mov rsi,[stage]
-    mov edx,256
+    mov edx,512
     call gpu_dma_copy
     call upload_rank_weights
     inc ebx
