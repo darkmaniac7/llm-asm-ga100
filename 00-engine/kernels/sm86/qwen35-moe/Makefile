@@ -13,7 +13,11 @@ ASM := nasm $(ARCH_ASMFLAGS) $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BUILD)/ -I../
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 .PHONY: all verify clean smoke_sm80
+ifeq ($(ARCH),sm80)
+all: $(BUILD)/qwen35 $(BUILD)/qwen35_tp_sm80 $(BUILD)/smoke_tp_sm80
+else
 all: $(BUILD)/qwen35
+endif
 clean:
 	rm -rf build build-*
 $(BUILD):
@@ -24,7 +28,7 @@ $(BUILD)/q8_imma.inc: base_kernels/kernels_prefill_sm86.asm Makefile | $(BUILD)
 	awk '/^; PREFILL KERNEL / { keep = ($$4 == "3:" || $$4 == "5:" || $$4 == "5A2:" || $$4 == "5B:") } keep { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print }' $< > $@
 $(BUILD)/decode_quant.inc: base_kernels/kernels_q4k_dp4a_sm86.asm Makefile | $(BUILD)
 	awk '/^; KERNEL / { keep = ($$3 == "1:" || $$3 == "6:") } /^%macro EMIT_Q4K_DP4A_COMPUTE/ { macro = 1 } /^%macro EMIT_Q6K_DP4A_LD_A/ { keep = 1 } keep || macro { if ($$0 == "align 256") print "KERNEL_ALIGN"; else print } /^%endmacro/ { macro = 0 }' $< > $@
-$(BUILD)/kernels.o: kernels.asm $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_prefill.asm kernels_attention.asm sass_qwen35_ext.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm kernels_prefill.asm kernels_attention.asm kernels_tp.asm sass_qwen35_ext.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BASE)/nvrm_consts.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -38,6 +42,8 @@ $(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/qwen35: $(OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
+$(BUILD)/qwen35_tp_sm80: $(OBJS)
+	ld -static -nostdlib -z noexecstack -o $@ $^
 $(BUILD)/smoke_sm80.o: smoke_sm80.asm $(BASE)/nvrm_consts.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	nasm -DGPU_TARGET_GA100 $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/ -o $@ $<
 $(BUILD)/nvrm_sm80.o: $(BASE)/nvrm.asm $(BASE)/nvrm_consts.inc | $(BUILD)
@@ -45,6 +51,10 @@ $(BUILD)/nvrm_sm80.o: $(BASE)/nvrm.asm $(BASE)/nvrm_consts.inc | $(BUILD)
 $(BUILD)/smoke_sm80: $(BUILD)/smoke_sm80.o $(BUILD)/nvrm_sm80.o $(BUILD)/syscalls.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 smoke_sm80: $(BUILD)/smoke_sm80
+$(BUILD)/smoke_tp_sm80.o: smoke_tp_sm80.asm $(BASE)/nvrm_consts.inc $(BASE)/sass_sm86.inc | $(BUILD)
+	nasm -DGPU_TARGET_GA100 -DSM80_ZERO_I2F $(ASMFLAGS) -Werror -f elf64 -I./ -I$(BASE)/ -I$(SHARED)/ -o $@ $<
+$(BUILD)/smoke_tp_sm80: $(BUILD)/smoke_tp_sm80.o $(BUILD)/nvrm_sm80.o $(BUILD)/syscalls.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/$(ARCH).bin
 	$(DISASM) -b $(ARCH_UPPER) $(BUILD)/$(ARCH).bin >$(BUILD)/$(ARCH).dis

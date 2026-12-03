@@ -70,7 +70,8 @@ default rel
 %define GPU_UUID            168     ; 16 bytes
 %define GPU_FB_SIZE         184     ; u64
 ; GPU_COMPUTE_CLASS (192), GPU_SASS_VERSION (196), GPU_CHAN_R595 (200) defined in nvrm_consts.inc
-%define GPU_CTX_SIZE        208
+%define GPU_DEV_PATH        208     ; char[32] ("/dev/nvidiaX\0")
+%define GPU_CTX_SIZE        256     ; power-of-2 stride (rank << 8)
 
 ; GPFIFO layout inside 3 MiB buffer:
 ;   Compute ring:  offset 0x000000 (0x10000 entries * 8B = 0x80000)
@@ -88,11 +89,43 @@ section .rodata
 str_dev_ctl:    db "/dev/nvidiactl", 0
 str_dev_uvm:    db "/dev/nvidia-uvm", 0
 str_dev_pfx:    db "/dev/nvidia", 0
+str_p2p_fb:     db "[tp] P2P unavailable, falling back to coherent sysmem", 10, 0
+
+section .data
+align 8
+global g_gpu_ptr
+global g_gpu_tp
+global g_gpu_rank
+g_gpu_ptr:      dq g_gpu
+g_gpu_tp:       dd 1
+g_gpu_rank:     dd 0
 
 section .bss
 alignb 64
 global g_gpu
-g_gpu:          resb GPU_CTX_SIZE
+g_gpu:          resb GPU_CTX_SIZE * MAX_TP
+
+; Shared process-wide UVM VA bump allocators & sorted PCI card table
+alignb 8
+g_low_va_cur:       resq 1
+g_high_va_cur:      resq 1
+g_sorted_cards:     resq 64
+g_sorted_card_cnt:  resd 1
+
+; Shared AllReduce / P2P buffers (16 MiB sysmem + optional 16 MiB rank-0 P2P VRAM)
+alignb 8
+global g_ar_cpu
+global g_ar_va
+global g_ar_sys_va
+global g_ar_p2p_active
+g_ar_cpu:           resq 1
+g_ar_va:            resq MAX_TP
+g_ar_sys_va:        resq MAX_TP
+g_ar_p2p_active:    resd 1
+g_ar_sys_hmem:      resd 1
+g_ar_p2p_va:        resq 1
+g_ar_p2p_hmem:      resd 1
+g_p2p_handles:      resd MAX_TP
 
 ; Static ioctl scratch buffers (zero stack bloat!)
 alignb 64
@@ -101,10 +134,12 @@ alignb 64
 g_uvm_mapext:   resb UVM_MAPEXT_SIZE            ; 9264 bytes
 alignb 64
 g_tmp_params:   resb 512                        ; generic params scratch
-g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
 
 section .text
 global gpu_init
+global gpu_init_multi
+global gpu_set_rank
+global gpu_enable_p2p
 global gpu_alloc
 global gpu_submit_compute
 global gpu_submit_copy
@@ -112,6 +147,7 @@ global gpu_wait_u64
 global gpu_fill_qmd_base
 global gpu_dma_copy
 global sys_write_str
+global sys_write_stderr
 global sys_print_u64
 global sys_print_hex64
 
@@ -147,12 +183,13 @@ do_ioctl:
 open_gpu_dev_fd:
     push    rbx
     sub     rsp, 16
-    lea     rdi, [rel g_dev_path]
+    mov     rax, [rel g_gpu_ptr]
+    lea     rdi, [rax + GPU_DEV_PATH]
     call    open_rw
     test    rax, rax
     js      .fail
     mov     rbx, rax
-    lea     rcx, [rel g_gpu]
+    mov     rcx, [rel g_gpu_ptr]
     mov     edx, [rcx + GPU_FD_CTL]
     mov     [rsp], edx
     mov     rdi, rbx
@@ -187,7 +224,7 @@ rm_alloc:
     mov     dword [rsp + NVOS21_PARMSSIZE], ecx
     mov     dword [rsp + NVOS21_STATUS], 0
 
-    lea     rbx, [rel g_gpu]
+    mov     rbx, [rel g_gpu_ptr]
     mov     edi, [rbx + GPU_FD_CTL]
     mov     rsi, IOCTL_NV_RM_ALLOC
     mov     rdx, rsp
@@ -196,6 +233,7 @@ rm_alloc:
     js      .err
     mov     eax, [rsp + NVOS21_STATUS]
     mov     [rbx + GPU_LAST_ERR], eax
+    mov     [rel g_gpu + GPU_LAST_ERR], eax
     test    eax, eax
     jnz     .err
     mov     eax, [rsp + NVOS21_HNEW]
@@ -212,7 +250,7 @@ rm_alloc:
 rm_control:
     push    rbx
     sub     rsp, NVOS54_SIZE + 8
-    lea     rbx, [rel g_gpu]
+    mov     rbx, [rel g_gpu_ptr]
     mov     eax, [rbx + GPU_HROOT]
     mov     dword [rsp + NVOS54_HCLIENT], eax
     mov     dword [rsp + NVOS54_HOBJECT], edi
@@ -230,6 +268,7 @@ rm_control:
     js      .err_sys
     mov     eax, [rsp + NVOS54_STATUS]
     mov     [rbx + GPU_LAST_ERR], eax
+    mov     [rel g_gpu + GPU_LAST_ERR], eax
     add     rsp, NVOS54_SIZE + 8
     pop     rbx
     ret
@@ -271,7 +310,7 @@ gpu_map_to_cpu:
     mov     rcx, NVOS33FD_SIZE
     call    zero_mem
 
-    lea     r9, [rel g_gpu]
+    mov     r9, [rel g_gpu_ptr]
     mov     eax, [r9 + GPU_HROOT]
     mov     [rsp + NVOS33_HCLIENT], eax
     mov     eax, [r9 + GPU_HDEVICE]
@@ -288,9 +327,10 @@ gpu_map_to_cpu:
     call    do_ioctl
     test    rax, rax
     js      .fail_close
-    lea     r9, [rel g_gpu]
+    mov     r9, [rel g_gpu_ptr]
     mov     eax, [rsp + NVOS33_STATUS]
     mov     [r9 + GPU_LAST_ERR], eax
+    mov     [rel g_gpu + GPU_LAST_ERR], eax
     test    eax, eax
     jnz     .fail_close
 
@@ -334,25 +374,24 @@ gpu_map_to_cpu:
 
 ; alloc_va(rdi = size, rsi = align, edx = force_low) -> rax = va
 alloc_va:
-    lea     rcx, [rel g_gpu]
     test    edx, edx
     jnz     .low
-    mov     rax, [rcx + GPU_HIGH_VA_CUR]
+    mov     rax, [rel g_high_va_cur]
     dec     rsi
     add     rax, rsi
     not     rsi
     and     rax, rsi
     lea     r8, [rax + rdi]
-    mov     [rcx + GPU_HIGH_VA_CUR], r8
+    mov     [rel g_high_va_cur], r8
     ret
 .low:
-    mov     rax, [rcx + GPU_LOW_VA_CUR]
+    mov     rax, [rel g_low_va_cur]
     dec     rsi
     add     rax, rsi
     not     rsi
     and     rax, rsi
     lea     r8, [rax + rdi]
-    mov     [rcx + GPU_LOW_VA_CUR], r8
+    mov     [rel g_low_va_cur], r8
     ret
 
 ; ============================================================================
@@ -397,7 +436,7 @@ gpu_alloc:
     mov     rcx, NVMEMALLOC_SIZE
     call    zero_mem
 
-    lea     rbx, [rel g_gpu]
+    mov     rbx, [rel g_gpu_ptr]
     mov     eax, [rbx + GPU_HROOT]
     mov     [rsp + NVMEMALLOC_OWNER], eax
     mov     dword [rsp + NVMEMALLOC_FORMAT], 6
@@ -593,7 +632,7 @@ gpu_alloc:
 gpu_submit_compute:
     push    r9
     push    r10
-    lea     r8, [rel g_gpu]
+    mov     r8, [rel g_gpu_ptr]
     mov     rcx, [r8 + GPU_COMP_PUT]
     mov     r9, rcx
     and     r9, GPFIFO_MASK             ; slot = put & 0xffff
@@ -625,7 +664,7 @@ gpu_submit_compute:
 gpu_submit_copy:
     push    r9
     push    r10
-    lea     r8, [rel g_gpu]
+    mov     r8, [rel g_gpu_ptr]
     mov     rcx, [r8 + GPU_COPY_PUT]
     mov     r9, rcx
     and     r9, GPFIFO_MASK
@@ -677,7 +716,7 @@ gpu_dma_copy:
     mov     r12, rdi                    ; dst
     mov     r13, rsi                    ; src
     mov     r14, rdx                    ; size
-    lea     rbx, [rel g_gpu]
+    mov     rbx, [rel g_gpu_ptr]
     mov     r8, [rbx + GPU_INIT_PB_VA]  ; pushbuffer at +0, semaphore at +0x8000
     lea     r9, [r8 + 0x8000]           ; sem_va (also CPU ptr!)
     inc     qword [rbx + GPU_SEM_SEQ]
@@ -868,7 +907,8 @@ gpu_fill_qmd_base:
     or      eax, (QMD_SASS_SM80 << 24)
     mov     [rbx + 31*4], eax
 %else
-    mov     ecx, [rel g_gpu + GPU_SASS_VERSION]
+    mov     rcx, [rel g_gpu_ptr]
+    mov     ecx, [rcx + GPU_SASS_VERSION]
     test    ecx, ecx
     jnz     .sass_ok
     mov     ecx, QMD_SASS_SM86
@@ -902,7 +942,7 @@ alloc_gpfifo_channel:
     mov     r12d, edi
     mov     r13, rsi
     mov     r14, rdx
-    lea     rbx, [rel g_gpu]
+    mov     rbx, [rel g_gpu_ptr]
 
     cmp     dword [rbx + GPU_CHAN_R595], 0
     jne     .try_r595
@@ -974,25 +1014,24 @@ alloc_gpfifo_channel:
 ; ============================================================================
 ; gpu_init(rdi = gpu_index) -> rax = 0 on success, negative error step on fail
 ; ============================================================================
-gpu_init:
+gpu_set_rank:
+    mov     [rel g_gpu_rank], edi
+    mov     eax, edi
+    shl     rax, 8
+    lea     rcx, [rel g_gpu]
+    add     rax, rcx
+    mov     [rel g_gpu_ptr], rax
+    ret
+
+; gpu_init_shared(): opens ONE /dev/nvidiactl, ONE /dev/nvidia-uvm (+mm),
+; allocates ONE NV01_ROOT_CLIENT, and PCI-sorts CARD_INFO once into g_sorted_cards.
+gpu_init_shared:
     push    rbx
-    push    rbp
     push    r12
     push    r13
-    push    r14
-    push    r15
-    sub     rsp, 40
-
-    mov     r12d, edi                   ; requested gpu_index (0..3)
+    sub     rsp, 72                     ; 64B visited mask + align
     lea     rbx, [rel g_gpu]
-    mov     rdi, rbx
-    mov     rcx, GPU_CTX_SIZE
-    call    zero_mem
-
-    mov     rax, GPU_LOW_VA_BASE
-    mov     [rbx + GPU_LOW_VA_CUR], rax
-    mov     rax, GPU_HIGH_VA_BASE
-    mov     [rbx + GPU_HIGH_VA_CUR], rax
+    mov     [rel g_gpu_ptr], rbx
 
     ; Step 1: Open /dev/nvidiactl, /dev/nvidia-uvm (x2)
     lea     rdi, [rel str_dev_ctl]
@@ -1059,39 +1098,88 @@ gpu_init:
     test    rax, rax
     js      .err6
 
-    ; Number valid devices by PCI domain, bus, slot and function. The RM
-    ; array uses device-minor order, which can change across driver loads.
-.select_card:
-    lea     rsi,[rel g_card_info]
-    mov     ecx,64
-    mov     r8,-1                       ; lowest remaining PCI address
-    xor     edi,edi                     ; selected record
-.scan_cards:
-    cmp     byte [rsi+CARDINFO_VALID],0
-    je      .next_card
-    mov     eax,[rsi+CARDINFO_PCI_DOMAIN]
-    shl     rax,24
-    mov     edx,[rsi+CARDINFO_PCI_BUS]
+    ; Sort all valid CARD_INFO records once by PCI domain/bus/slot/fn without
+    ; mutating g_card_info, so multi-GPU init can pick any GPU index permutation.
+    mov     rdi, rsp
+    mov     rcx, 64
+    call    zero_mem
+    xor     r12d, r12d                  ; sorted count
+.sort_next:
+    lea     rsi, [rel g_card_info]
+    xor     ecx, ecx                    ; slot index 0..63
+    mov     r8, -1                      ; lowest remaining PCI address
+    xor     edi, edi                    ; selected record ptr
+    mov     r13d, -1                    ; selected slot index
+.sort_scan:
+    cmp     byte [rsp + rcx], 0
+    jne     .sort_skip
+    cmp     byte [rsi + CARDINFO_VALID], 0
+    je      .sort_skip
+    mov     eax, [rsi + CARDINFO_PCI_DOMAIN]
+    shl     rax, 24
+    mov     edx, [rsi + CARDINFO_PCI_BUS]
     bswap   edx
-    shr     edx,8
-    or      rax,rdx
-    cmp     rax,r8
-    cmovb   rdi,rsi
-    cmovb   r8,rax
-.next_card:
-    add     rsi,CARDINFO_SIZE
-    dec     ecx
-    jnz     .scan_cards
-    test    rdi,rdi
-    jz      .err7
-    mov     rsi,rdi
-    test    r12d,r12d
-    jz      .found_card
-    mov     byte [rdi+CARDINFO_VALID],0
-    dec     r12d
-    jmp     .select_card
+    shr     edx, 8
+    or      rax, rdx
+    cmp     rax, r8
+    jae     .sort_skip
+    mov     r8, rax
+    mov     rdi, rsi
+    mov     r13d, ecx
+.sort_skip:
+    add     rsi, CARDINFO_SIZE
+    inc     ecx
+    cmp     ecx, 64
+    jb      .sort_scan
+    test    rdi, rdi
+    jz      .sort_done
+    mov     byte [rsp + r13], 1
+    lea     rax, [rel g_sorted_cards]
+    mov     [rax + r12*8], rdi
+    inc     r12d
+    jmp     .sort_next
+.sort_done:
+    mov     [rel g_sorted_card_cnt], r12d
+    xor     eax, eax
+.shared_ret:
+    add     rsp, 72
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.err1:  mov rax, -1
+        jmp .shared_ret
+.err2:  mov rax, -2
+        jmp .shared_ret
+.err3:  mov rax, -3
+        jmp .shared_ret
+.err4:  mov rax, -4
+        jmp .shared_ret
+.err5:  mov rax, -5
+        jmp .shared_ret
+.err6:  mov rax, -6
+        jmp .shared_ret
 
-.found_card:
+; ============================================================================
+; gpu_init_rank(edi = gpu_index): initialize currently active [g_gpu_ptr] rank
+; Assumes shared fd_ctl, fd_uvm, fd_uvm2, hRoot already copied into [g_gpu_ptr].
+; ============================================================================
+gpu_init_rank:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+
+    mov     r12d, edi
+    mov     rbx, [rel g_gpu_ptr]
+    cmp     r12d, [rel g_sorted_card_cnt]
+    jae     .err7
+    lea     rax, [rel g_sorted_cards]
+    mov     rsi, [rax + r12*8]
+
     mov     eax, [rsi + CARDINFO_GPU_ID]
     mov     [rbx + GPU_ID], eax
     mov     eax, [rsi + CARDINFO_MINOR]
@@ -1099,8 +1187,8 @@ gpu_init:
     mov     rax, [rsi + CARDINFO_FB_SIZE]
     mov     [rbx + GPU_FB_SIZE], rax
 
-    ; Build "/dev/nvidia<minor>" in g_dev_path
-    lea     rdi, [rel g_dev_path]
+    ; Build "/dev/nvidia<minor>" in this rank GPU_DEV_PATH
+    lea     rdi, [rbx + GPU_DEV_PATH]
     lea     rsi, [rel str_dev_pfx]
     mov     rcx, 11
     rep     movsb
@@ -1679,12 +1767,6 @@ gpu_init:
     mov     rax, -%1
     jmp     .ret
 %endmacro
-ERR_RET 1
-ERR_RET 2
-ERR_RET 3
-ERR_RET 4
-ERR_RET 5
-ERR_RET 6
 ERR_RET 7
 ERR_RET 8
 ERR_RET 9
@@ -1722,6 +1804,532 @@ ERR_RET 34
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ============================================================================
+; gpu_init(rdi = gpu_index) -> rax = 0 on success, <0 error stage code
+; 100% backward-compatible single-GPU initialization.
+; ============================================================================
+gpu_init:
+    push    rbx
+    mov     ebx, edi
+    lea     rdi, [rel g_gpu]
+    mov     rcx, GPU_CTX_SIZE
+    call    zero_mem
+    lea     rax, [rel g_gpu]
+    mov     [rel g_gpu_ptr], rax
+    mov     dword [rel g_gpu_tp], 1
+    mov     dword [rel g_gpu_rank], 0
+    mov     qword [rel g_ar_cpu], 0
+    mov     qword [rel g_ar_p2p_va], 0
+    mov     dword [rel g_ar_p2p_active], 0
+    mov     rax, GPU_LOW_VA_BASE
+    mov     [rel g_low_va_cur], rax
+    mov     rax, GPU_HIGH_VA_BASE
+    mov     [rel g_high_va_cur], rax
+
+    call    gpu_init_shared
+    test    rax, rax
+    js      .done
+    mov     edi, ebx
+    call    gpu_init_rank
+.done:
+    pop     rbx
+    ret
+
+; ============================================================================
+; Internal helper: UVM_MAP_EXTERNAL_ALLOCATION across all [g_gpu_tp] ranks
+; rdi = base_va, rsi = length, edx = hMemory -> rax = 0 on success, <0 on fail
+; ============================================================================
+uvm_map_all_ranks:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14d, edx
+
+    lea     rdi, [rel g_uvm_mapext]
+    mov     rcx, UVM_MAPEXT_SIZE
+    call    zero_mem
+    lea     rdi, [rel g_uvm_mapext]
+    mov     [rdi + UVM_MAPEXT_BASE], r12
+    mov     [rdi + UVM_MAPEXT_LENGTH], r13
+
+    mov     ecx, [rel g_gpu_tp]
+    mov     [rdi + UVM_MAPEXT_ATTR_CNT], rcx
+    xor     ebx, ebx                    ; rank = 0..tp-1
+    lea     r8, [rdi + UVM_MAPEXT_ATTRS]
+.fill_attr:
+    mov     rax, rbx
+    shl     rax, 8
+    lea     r9, [rel g_gpu]
+    add     r9, rax
+    mov     rax, [r9 + GPU_UUID]
+    mov     [r8 + 0], rax
+    mov     rax, [r9 + GPU_UUID + 8]
+    mov     [r8 + 8], rax
+    mov     dword [r8 + 16], 1          ; UvmGpuMappingTypeReadWrite
+    add     r8, UVM_MAPEXT_ATTR_STRIDE
+    inc     ebx
+    cmp     ebx, ecx
+    jb      .fill_attr
+
+    lea     r9, [rel g_gpu]
+    mov     eax, [r9 + GPU_FD_CTL]
+    mov     [rdi + UVM_MAPEXT_RMFD], eax
+    mov     eax, [r9 + GPU_HROOT]
+    mov     [rdi + UVM_MAPEXT_HCLIENT], eax
+    mov     [rdi + UVM_MAPEXT_HMEMORY], r14d
+
+    mov     edi, [r9 + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_MAP_EXTERNAL_ALLOCATION
+    lea     rdx, [rel g_uvm_mapext]
+    call    do_ioctl
+    test    rax, rax
+    js      .fail
+    lea     rdi, [rel g_uvm_mapext]
+    mov     eax, [rdi + UVM_MAPEXT_STATUS]
+    mov     [rel g_gpu + GPU_LAST_ERR], eax
+    test    eax, eax
+    jnz     .fail
+    xor     eax, eax
+    jmp     .ret
+.fail:
+    mov     rax, -1
+.ret:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ============================================================================
+; gpu_init_multi(rdi = &gpu_indices_u32, rsi = tp_count) -> rax = 0 or <0
+; Initializes 1..MAX_TP GPUs sharing ONE /dev/nvidiactl, ONE hRoot, ONE UVM fd,
+; and maps ONE 16 MiB host-coherent NV01_MEMORY_SYSTEM buffer into CPU + all GPUs.
+; ============================================================================
+gpu_init_multi:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, NVMEMALLOC_SIZE + 48   ; aligned stack frame
+
+    mov     r12, rdi                    ; &gpu_indices_u32
+    mov     r13d, esi                   ; tp_count
+    test    r13d, r13d
+    jz      .err35
+    cmp     r13d, MAX_TP
+    ja      .err35
+
+    lea     rdi, [rel g_gpu]
+    mov     rcx, GPU_CTX_SIZE * MAX_TP
+    call    zero_mem
+    lea     rdi, [rel g_ar_va]
+    mov     rcx, MAX_TP * 8
+    call    zero_mem
+    lea     rdi, [rel g_ar_sys_va]
+    mov     rcx, MAX_TP * 8
+    call    zero_mem
+    lea     rdi, [rel g_p2p_handles]
+    mov     rcx, MAX_TP * 4
+    call    zero_mem
+
+    mov     qword [rel g_ar_cpu], 0
+    mov     qword [rel g_ar_p2p_va], 0
+    mov     dword [rel g_ar_p2p_active], 0
+    mov     dword [rel g_ar_sys_hmem], 0
+    mov     dword [rel g_ar_p2p_hmem], 0
+    mov     rax, GPU_LOW_VA_BASE
+    mov     [rel g_low_va_cur], rax
+    mov     rax, GPU_HIGH_VA_BASE
+    mov     [rel g_high_va_cur], rax
+    mov     [rel g_gpu_tp], r13d
+    xor     edi, edi
+    call    gpu_set_rank
+
+    call    gpu_init_shared
+    test    rax, rax
+    js      .ret
+
+    xor     ebx, ebx                    ; rank = 0..tp-1
+.rank_lp:
+    mov     edi, ebx
+    call    gpu_set_rank
+    test    ebx, ebx
+    jz      .rank_go
+    ; Copy shared CTL, UVM, UVM2 fds and hRoot from rank 0
+    lea     rsi, [rel g_gpu]
+    mov     rdi, [rel g_gpu_ptr]
+    mov     eax, [rsi + GPU_FD_CTL]
+    mov     [rdi + GPU_FD_CTL], eax
+    mov     eax, [rsi + GPU_FD_UVM]
+    mov     [rdi + GPU_FD_UVM], eax
+    mov     eax, [rsi + GPU_FD_UVM2]
+    mov     [rdi + GPU_FD_UVM2], eax
+    mov     eax, [rsi + GPU_HROOT]
+    mov     [rdi + GPU_HROOT], eax
+.rank_go:
+    mov     edi, [r12 + rbx*4]
+    call    gpu_init_rank
+    test    rax, rax
+    js      .ret
+    inc     ebx
+    cmp     ebx, r13d
+    jb      .rank_lp
+
+    ; Allocate ONE shared 16 MiB host-coherent NV01_MEMORY_SYSTEM buffer under rank 0
+    xor     edi, edi
+    call    gpu_set_rank
+
+    mov     rdi, AR_BUF_BYTES
+    mov     rsi, 0x200000               ; 2 MiB aligned
+    mov     edx, 1                      ; low VA (<40-bit)
+    call    alloc_va
+    mov     r14, rax                    ; r14 = ar_va
+
+    mov     rdi, rsp
+    mov     rcx, NVMEMALLOC_SIZE
+    call    zero_mem
+    lea     rbx, [rel g_gpu]
+    mov     eax, [rbx + GPU_HROOT]
+    mov     [rsp + NVMEMALLOC_OWNER], eax
+    mov     dword [rsp + NVMEMALLOC_TYPE], NVOS32_TYPE_NOTIFIER
+    mov     dword [rsp + NVMEMALLOC_FLAGS], NVOS32_FL_SYSMEM
+    mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_SYSMEM_4K
+    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K
+    mov     dword [rsp + NVMEMALLOC_FORMAT], 6
+    mov     qword [rsp + NVMEMALLOC_MEMSIZE], AR_BUF_BYTES
+    mov     qword [rsp + NVMEMALLOC_ALIGN], 0x1000
+    mov     qword [rsp + NVMEMALLOC_LIMIT], (AR_BUF_BYTES - 1)
+
+    mov     edi, [rbx + GPU_HDEVICE]
+    mov     esi, NV01_MEMORY_SYSTEM
+    mov     rdx, rsp
+    mov     ecx, NVMEMALLOC_SIZE
+    mov     r8d, [rbx + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .err36
+    mov     ebp, eax                    ; ebp = hMem_ar_sys
+    mov     [rel g_ar_sys_hmem], ebp
+
+    ; CPU mmap at exact same VA (MAP_FIXED -> g_ar_cpu == ar_va)
+    mov     edi, ebp
+    mov     rsi, AR_BUF_BYTES
+    mov     rdx, r14
+    xor     ecx, ecx
+    mov     r8d, 1                      ; is_sysmem = 1
+    call    gpu_map_to_cpu
+    cmp     rax, r14
+    jne     .err37
+
+    ; Zero the 16 MiB coherent sysmem buffer
+    mov     rdi, r14
+    xor     eax, eax
+    mov     rcx, (AR_BUF_BYTES >> 3)
+    rep     stosq
+    sfence
+
+    ; UVM_CREATE_EXTERNAL_RANGE once for [ar_va, ar_va + 16 MiB)
+    lea     rdi, [rsp + NVMEMALLOC_SIZE]
+    mov     rcx, UVM_EXTRANGE_SIZE
+    call    zero_mem
+    mov     [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_BASE], r14
+    mov     qword [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_LENGTH], AR_BUF_BYTES
+    mov     edi, [rbx + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_CREATE_EXTERNAL_RANGE
+    lea     rdx, [rsp + NVMEMALLOC_SIZE]
+    call    do_ioctl
+    test    rax, rax
+    js      .err38
+    mov     eax, [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_STATUS]
+    mov     [rel g_gpu + GPU_LAST_ERR], eax
+    test    eax, eax
+    jnz     .err38
+
+    ; UVM_MAP_EXTERNAL_ALLOCATION into ALL tp_count GPUs
+    mov     rdi, r14
+    mov     rsi, AR_BUF_BYTES
+    mov     edx, ebp
+    call    uvm_map_all_ranks
+    test    rax, rax
+    js      .err39
+
+    mov     [rel g_ar_cpu], r14
+    xor     ecx, ecx
+    lea     r8, [rel g_ar_va]
+    lea     r9, [rel g_ar_sys_va]
+.set_ar:
+    mov     [r8 + rcx*8], r14
+    mov     [r9 + rcx*8], r14
+    inc     ecx
+    cmp     ecx, r13d
+    jb      .set_ar
+
+    xor     edi, edi
+    call    gpu_set_rank
+    xor     eax, eax
+    jmp     .ret
+
+.err35: mov rax, -35
+        jmp .ret
+.err36: mov rax, -36
+        jmp .ret
+.err37: mov rax, -37
+        jmp .ret
+.err38: mov rax, -38
+        jmp .ret
+.err39: mov rax, -39
+.ret:
+    add     rsp, NVMEMALLOC_SIZE + 48
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
+; gpu_enable_p2p() -> rax = 1 if BAR1 P2P active, 0 if fell back to sysmem
+; Enables NV50_P2P (0x503B) + UVM_ENABLE_PEER_ACCESS (0x1d) for rank 0 <-> peers,
+; allocates 16 MiB VRAM on rank 0 and maps it into all TP GPUs via UVM.
+; On any failure, cleans up and falls back cleanly to coherent sysmem.
+; ============================================================================
+gpu_enable_p2p:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, NVMEMALLOC_SIZE + 48
+
+    mov     r13d, [rel g_gpu_tp]
+    cmp     r13d, 2
+    jb      .no_p2p
+
+    xor     edi, edi
+    call    gpu_set_rank
+    lea     r12, [rel g_gpu]            ; rank 0 ctx
+
+    ; Step 1: Enable NV50_P2P + UVM_ENABLE_PEER_ACCESS for every peer r = 1..tp-1
+    mov     ebx, 1
+.peer_lp:
+    mov     rax, rbx
+    shl     rax, 8
+    lea     r14, [r12 + rax]            ; rank r ctx
+
+    ; Alloc NV50_P2P (0x503B) under hRoot
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, NV503B_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    mov     eax, [r12 + GPU_HSUBDEV]
+    mov     [rdx + NV503B_HSUBDEV], eax
+    mov     eax, [r14 + GPU_HSUBDEV]
+    mov     [rdx + NV503B_HPEER_SUBDEV], eax
+    mov     edi, [r12 + GPU_HROOT]
+    mov     esi, NV50_P2P
+    mov     ecx, NV503B_SIZE
+    mov     r8d, [r12 + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .fallback
+    lea     rcx, [rel g_p2p_handles]
+    mov     [rcx + rbx*4], eax
+
+    ; UVM_ENABLE_PEER_ACCESS (ioctl 0x1d)
+    lea     rdi, [rel g_tmp_params]
+    mov     rcx, UVM_PEER_SIZE
+    call    zero_mem
+    lea     rdx, [rel g_tmp_params]
+    mov     rax, [r12 + GPU_UUID]
+    mov     [rdx + UVM_PEER_UUID_A], rax
+    mov     rax, [r12 + GPU_UUID + 8]
+    mov     [rdx + UVM_PEER_UUID_A + 8], rax
+    mov     rax, [r14 + GPU_UUID]
+    mov     [rdx + UVM_PEER_UUID_B], rax
+    mov     rax, [r14 + GPU_UUID + 8]
+    mov     [rdx + UVM_PEER_UUID_B + 8], rax
+    mov     edi, [r12 + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_ENABLE_PEER_ACCESS
+    call    do_ioctl
+    test    rax, rax
+    js      .fallback
+    lea     rdx, [rel g_tmp_params]
+    mov     eax, [rdx + UVM_PEER_STATUS]
+    test    eax, eax
+    jz      .peer_ok
+    cmp     eax, 0x34                   ; NV_ERR_INVALID_DEVICE if already enabled (NVLink)
+    jne     .fallback
+.peer_ok:
+    inc     ebx
+    cmp     ebx, r13d
+    jb      .peer_lp
+
+    ; Step 2: Allocate 16 MiB VRAM on rank 0 (2 MiB huge pages)
+    mov     rdi, AR_BUF_BYTES
+    mov     rsi, 0x200000
+    xor     edx, edx                    ; high VA
+    call    alloc_va
+    mov     r14, rax                    ; r14 = p2p_va
+
+    mov     rdi, rsp
+    mov     rcx, NVMEMALLOC_SIZE
+    call    zero_mem
+    mov     eax, [r12 + GPU_HROOT]
+    mov     [rsp + NVMEMALLOC_OWNER], eax
+    mov     dword [rsp + NVMEMALLOC_TYPE], NVOS32_TYPE_IMAGE
+    mov     dword [rsp + NVMEMALLOC_FLAGS], NVOS32_FL_VRAM
+    mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_VRAM_2M
+    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_VRAM_2M
+    mov     dword [rsp + NVMEMALLOC_FORMAT], 6
+    mov     qword [rsp + NVMEMALLOC_MEMSIZE], AR_BUF_BYTES
+    mov     qword [rsp + NVMEMALLOC_ALIGN], 0x200000
+    mov     qword [rsp + NVMEMALLOC_LIMIT], (AR_BUF_BYTES - 1)
+
+    mov     edi, [r12 + GPU_HDEVICE]
+    mov     esi, NV01_MEMORY_LOCAL_USER
+    mov     rdx, rsp
+    mov     ecx, NVMEMALLOC_SIZE
+    mov     r8d, [r12 + GPU_HROOT]
+    call    rm_alloc
+    test    eax, eax
+    jz      .fallback
+    mov     ebp, eax                    ; ebp = hMem_p2p
+
+    ; Step 3: UVM_CREATE_EXTERNAL_RANGE + UVM_MAP_EXTERNAL_ALLOCATION across all ranks
+    lea     rdi, [rsp + NVMEMALLOC_SIZE]
+    mov     rcx, UVM_EXTRANGE_SIZE
+    call    zero_mem
+    mov     [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_BASE], r14
+    mov     qword [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_LENGTH], AR_BUF_BYTES
+    mov     edi, [r12 + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_CREATE_EXTERNAL_RANGE
+    lea     rdx, [rsp + NVMEMALLOC_SIZE]
+    call    do_ioctl
+    test    rax, rax
+    js      .free_vram_fb
+    mov     eax, [rsp + NVMEMALLOC_SIZE + UVM_EXTRANGE_STATUS]
+    test    eax, eax
+    jnz     .free_vram_fb
+
+    mov     rdi, r14
+    mov     rsi, AR_BUF_BYTES
+    mov     edx, ebp
+    call    uvm_map_all_ranks
+    test    rax, rax
+    js      .free_range_fb
+
+    ; Zero rank 0 P2P VRAM buffer from zeroed coherent sysmem buffer via Copy Engine
+    mov     rdi, r14
+    mov     rsi, [rel g_ar_cpu]
+    mov     rdx, AR_BUF_BYTES
+    call    gpu_dma_copy
+
+    mov     [rel g_ar_p2p_va], r14
+    mov     [rel g_ar_p2p_hmem], ebp
+    mov     dword [rel g_ar_p2p_active], 1
+    xor     ecx, ecx
+    lea     r8, [rel g_ar_va]
+.set_p2p:
+    mov     [r8 + rcx*8], r14
+    inc     ecx
+    cmp     ecx, r13d
+    jb      .set_p2p
+
+    mov     eax, 1
+    jmp     .ret
+
+.free_range_fb:
+    lea     rdi, [rsp + NVMEMALLOC_SIZE]
+    mov     rcx, UVM_FREE_SIZE
+    call    zero_mem
+    mov     [rsp + NVMEMALLOC_SIZE + UVM_FREE_BASE], r14
+    mov     qword [rsp + NVMEMALLOC_SIZE + UVM_FREE_LENGTH], AR_BUF_BYTES
+    mov     edi, [r12 + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_FREE
+    lea     rdx, [rsp + NVMEMALLOC_SIZE]
+    call    do_ioctl
+.free_vram_fb:
+    mov     eax, [r12 + GPU_HROOT]
+    mov     [rsp + 0], eax
+    mov     eax, [r12 + GPU_HDEVICE]
+    mov     [rsp + 4], eax
+    mov     [rsp + 8], ebp
+    mov     dword [rsp + 12], 0
+    mov     edi, [r12 + GPU_FD_CTL]
+    mov     esi, IOCTL_NV_RM_FREE
+    mov     rdx, rsp
+    call    do_ioctl
+.fallback:
+    ; Free any NV50_P2P handles allocated before failure
+    mov     ebx, 1
+.free_p2p_lp:
+    lea     rcx, [rel g_p2p_handles]
+    mov     eax, [rcx + rbx*4]
+    test    eax, eax
+    jz      .free_p2p_next
+    mov     dword [rcx + rbx*4], 0
+    mov     edx, [r12 + GPU_HROOT]
+    mov     [rsp + 0], edx
+    mov     [rsp + 4], edx
+    mov     [rsp + 8], eax
+    mov     dword [rsp + 12], 0
+    mov     edi, [r12 + GPU_FD_CTL]
+    mov     esi, IOCTL_NV_RM_FREE
+    mov     rdx, rsp
+    call    do_ioctl
+.free_p2p_next:
+    inc     ebx
+    cmp     ebx, r13d
+    jb      .free_p2p_lp
+
+    mov     dword [rel g_ar_p2p_active], 0
+    mov     r14, [rel g_ar_cpu]
+    xor     ecx, ecx
+    lea     r8, [rel g_ar_va]
+.restore_sys:
+    mov     [r8 + rcx*8], r14
+    inc     ecx
+    cmp     ecx, r13d
+    jb      .restore_sys
+
+    lea     rdi, [rel str_p2p_fb]
+    call    sys_write_stderr
+.no_p2p:
+    xor     eax, eax
+.ret:
+    add     rsp, NVMEMALLOC_SIZE + 48
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; sys_write_stderr(rdi = nul-terminated string)
+sys_write_stderr:
+    push    rdi
+    xor     ecx, ecx
+.len_lp:
+    cmp     byte [rdi + rcx], 0
+    je      .do_wr
+    inc     rcx
+    jmp     .len_lp
+.do_wr:
+    pop     rsi
+    mov     rdx, rcx
+    mov     edi, 2
+    mov     eax, SYS_write
+    syscall
     ret
 
 ; ============================================================================

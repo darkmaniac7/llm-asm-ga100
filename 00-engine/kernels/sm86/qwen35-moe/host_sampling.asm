@@ -102,12 +102,8 @@ sample_logits:
     push r13
     push r14
     push r15
-    mov rdi,[stage]
-    mov rsi,[logits]
-    mov rdx,[vocab]
-    shl rdx,2
-    call gpu_dma_copy
-    mov r12,[stage]
+    call gather_logits_to_host
+    mov r12,rax
     mov r13d,[vocab]
     cmp dword [repeat_penalty],0x3f800000
     je .heap

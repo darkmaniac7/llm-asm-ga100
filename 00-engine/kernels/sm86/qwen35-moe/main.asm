@@ -2,7 +2,10 @@ bits 64
 default rel
 %define CHUNK 512
 %include "nvrm_consts.inc"
-extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
+extern gpu_init,gpu_init_multi,gpu_set_rank,gpu_enable_p2p
+extern gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy
+extern g_ar_cpu,g_ar_va,g_ar_sys_va,g_ar_p2p_active
+extern k_allreduce_f32_sm80,k_moe_slice_slots_sm80,k_moe_scatter_sum_sm80,k_argmax_p2_tp_sm80
 extern sys_openat_ro,sys_close,sys_fstat,sys_mmap_file,sys_write_all
 extern write_f64_2dp,parse_f32,exp_f64
 extern sys_write_str,sys_print_u64,str_eq,str_len,parse_u64,sys_clock_ns
@@ -44,7 +47,7 @@ extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_hmma,k_moe_grou
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
 section .rodata
-usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
+usage: db 'qwen35 -m MODEL (--gpu N | --gpus A,B,... [--p2p]) [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
@@ -62,6 +65,8 @@ m_opt: db '-m',0
 model_opt: db '--model',0
 serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
+gpus_opt: db '--gpus',0
+p2p_opt: db '--p2p',0
 inspect_opt: db '--inspect',0
 upload_opt: db '--upload',0
 uploaded: db 'VRAM upload complete',10,0
@@ -85,6 +90,11 @@ section .bss
 model_path: resq 1
 inspect: resb 1
 device: resd 1
+gpu_indices: resd MAX_TP
+tp_count: resd 1
+tp_shift: resd 1
+cur_rank: resd 1
+want_p2p: resb 1
 kv_half: resb 1
 use_imma: resb 1
 first_id: resd 1
@@ -97,6 +107,10 @@ _start:
     mov byte [use_imma],1
     mov byte [kv_half],1
     mov dword [device],-1
+    mov dword [tp_count],1
+    mov dword [tp_shift],0
+    mov dword [cur_rank],0
+    mov byte [want_p2p],0
     mov qword [max_seq],4096
     mov qword [gen_count],32
     mov qword [prompt_text],prompt_default
@@ -129,6 +143,8 @@ _start:
     OPTION model_opt,.model
     OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
+    OPTION gpus_opt,.gpus
+    OPTION p2p_opt,.p2p
     OPTION inspect_opt,.inspect
     OPTION upload_opt,.upload
     OPTION token_opt,.token
@@ -255,6 +271,58 @@ _start:
     call next_option
     call number
     mov [device],eax
+    mov [gpu_indices],eax
+    mov dword [tp_count],1
+    mov dword [tp_shift],0
+    jmp .options
+.p2p:
+    mov byte [want_p2p],1
+    jmp .options
+.gpus:
+    call next_option
+    mov rsi,rdi
+    xor ecx,ecx
+.gpus_tok:
+    cmp ecx,MAX_TP
+    jae usage_error
+    xor eax,eax
+    xor edx,edx
+.gpus_dig:
+    movzx r8d,byte [rsi]
+    cmp r8b,'0'
+    jb .gpus_sep
+    cmp r8b,'9'
+    ja .gpus_sep
+    sub r8d,'0'
+    imul eax,eax,10
+    add eax,r8d
+    mov edx,1
+    inc rsi
+    jmp .gpus_dig
+.gpus_sep:
+    test edx,edx
+    jz usage_error
+    cmp eax,64
+    jae usage_error
+    mov [gpu_indices+rcx*4],eax
+    inc ecx
+    cmp byte [rsi],','
+    jne .gpus_end
+    inc rsi
+    jmp .gpus_tok
+.gpus_end:
+    cmp byte [rsi],0
+    jne usage_error
+    test ecx,ecx
+    jz usage_error
+    lea edx,[rcx-1]
+    test ecx,edx
+    jnz usage_error                 ; TP must be power of 2 (1, 2, 4, 8)
+    mov [tp_count],ecx
+    bsf eax,ecx
+    mov [tp_shift],eax
+    mov eax,[gpu_indices]
+    mov [device],eax
     jmp .options
 .inspect:
     mov byte [inspect],1
@@ -294,6 +362,9 @@ _start:
     je usage_error
     xor edi,edi
     mov [device],edi
+    mov [gpu_indices],edi
+    mov dword [tp_count],1
+    mov dword [tp_shift],0
 .dev_ok:
     cmp edi,64
     jae usage_error

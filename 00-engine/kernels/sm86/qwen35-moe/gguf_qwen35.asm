@@ -11,7 +11,13 @@ struc tensor
     .row: resq 1
     .offset: resq 1
     .bytes: resq 1
-    .imma: resq 1                   ; optional row-planar Q8 copy
+    .imma: resq 1                   ; optional row-planar Q8 copy (relative offset + 1)
+    .gguf_off: resq 1               ; pristine byte offset in mmap GGUF data section
+    .full_row: resq 1               ; pristine full row stride in bytes
+    .full_n: resd 1                 ; pristine full rows (N)
+    .full_k: resd 1                 ; pristine full cols (K)
+    .shard_kind: resd 1             ; 0=repl,1=qkv/conv,2=dn_v_row,3=dn_v_1d,4=so_col,5=row_slice,6=kv_slice,7=wo_col
+    .pad: resd 1
 endstruc
 section .bss
 tensor_index: resb MAX_TENSORS * tensor_size
@@ -185,6 +191,14 @@ gg_open:
     mov [r15+tensor.bytes],rax
     lodsq
     mov [r15+tensor.offset],rax
+    mov [r15+tensor.gguf_off],rax
+    mov eax,[r15+tensor.k]
+    mov [r15+tensor.full_k],eax
+    mov eax,[r15+tensor.n]
+    mov [r15+tensor.full_n],eax
+    mov rax,[r15+tensor.row]
+    mov [r15+tensor.full_row],rax
+    mov dword [r15+tensor.shard_kind],0
     add r15,tensor_size
     dec r14
     jnz .tensor

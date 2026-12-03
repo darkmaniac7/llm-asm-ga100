@@ -841,4 +841,7 @@ global k_quant_q8_1_vec,k_matvec_q6_k_q8_1
 KERNEL k_profile_marker
     FINISH
 %endif
+%define AR_SLOT0_OFF 0x00200000
+%define AR_SLOT1_OFF 0x00800000
+%include "kernels_tp.asm"
 sass_end:

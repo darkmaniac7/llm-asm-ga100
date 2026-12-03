@@ -403,3 +403,37 @@
 %define GPU_COMPUTE_CLASS       192     ; u32: AMPERE_COMPUTE_B (0xC7C0) or ADA_COMPUTE_A (0xC9C0)
 %define GPU_SASS_VERSION        196     ; u32: QMD_SASS_SM86 (0x86) or QMD_SASS_SM89 (0x89)
 %define GPU_CHAN_R595           200     ; u32: 0 = R610 376B channel params, 1 = R595 368B
+
+; --- Multi-GPU / Tensor-Parallel + P2P Constants (verified against open-gpu-kernel-modules 580/615) ---
+%define MAX_TP                          8
+%define AR_BUF_BYTES                    0x01000000  ; 16 MiB shared AllReduce buffer
+%define AR_FLAGS_OFF                    0x00000000  ; per-rank 64B cache-line flags (r * 64)
+%define AR_ARGMAX_OFF                   0x00000200  ; per-rank 64B cache-line (f32 val, u32 gid) in sysmem
+%define AR_LOGITS_OFF                   0x00001000  ; 1 MiB gathered FP32 logits in sysmem
+%define AR_SLOT0_OFF                    0x00200000  ; 6 MiB double-buffer slot 0
+%define AR_SLOT1_OFF                    0x00800000  ; 6 MiB double-buffer slot 1
+%define AR_SLOT_BYTES                   0x00600000  ; 6 MiB per slot
+
+%define IOCTL_UVM_ENABLE_PEER_ACCESS    0x0000001d  ; UVM_IOCTL_BASE(29)
+%define NV50_P2P                        0x0000503b
+
+; UVM_ENABLE_PEER_ACCESS_PARAMS (36 bytes)
+%define UVM_PEER_SIZE                   36
+%define UVM_PEER_UUID_A                 0
+%define UVM_PEER_UUID_B                 16
+%define UVM_PEER_STATUS                 32
+
+; UVM_FREE_PARAMS (24 bytes)
+%define UVM_FREE_SIZE                   24
+%define UVM_FREE_BASE                   0
+%define UVM_FREE_LENGTH                 8
+%define UVM_FREE_STATUS                 16
+
+; UvmGpuMappingAttributes stride (36 bytes)
+%define UVM_MAPEXT_ATTR_STRIDE          36
+
+; NV503B_ALLOC_PARAMETERS (72 bytes)
+%define NV503B_SIZE                     72
+%define NV503B_HSUBDEV                  0
+%define NV503B_HPEER_SUBDEV             4
+%define NV503B_FLAGS                    28

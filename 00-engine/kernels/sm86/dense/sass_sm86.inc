@@ -675,6 +675,52 @@
     dq (0x000000000c101d3f | (%4))
 %endmacro
 
+; System-scope coherent global memory ops & fences (verified via nvcc/nvdisasm -b SM80)
+%macro S_LDG_E_STRONG_SYS 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1f5900 | (%4))
+%endmacro
+
+%macro S_LDG_E_64_STRONG_SYS 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1f5b00 | (%4))
+%endmacro
+
+%macro S_LDG_E_128_STRONG_SYS 4-5 PRED_PT
+    dq (0x0981 | (((%5) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (0x3f << 32) | (((%3) & 0xffffff) << 40))
+    dq (0x000000000c1f5d00 | (%4))
+%endmacro
+
+%macro S_STG_E_STRONG_SYS 4-5 PRED_PT
+    dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
+    dq (0x000000000c11593f | (%4))
+%endmacro
+
+%macro S_STG_E_64_STRONG_SYS 4-5 PRED_PT
+    dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
+    dq (0x000000000c115b3f | (%4))
+%endmacro
+
+%macro S_STG_E_128_STRONG_SYS 4-5 PRED_PT
+    dq (0x0986 | (((%5) & 15) << 12) | (((%1) & 255) << 24) | (((%3) & 255) << 32) | (((%2) & 0xffffff) << 40))
+    dq (0x000000000c115d3f | (%4))
+%endmacro
+
+%macro S_MEMBAR_ALL_SYS 0-2 CTRL_ALU(5), PRED_PT
+    dq (0x0992 | (((%2) & 15) << 12))
+    dq (0x000000000000b000 | (%1))
+%endmacro
+
+%macro S_ERRBAR 0-2 CTRL_ALU(5), PRED_PT
+    dq (0x09ab | (((%2) & 15) << 12))
+    dq (%1)
+%endmacro
+
+%macro S_CCTL_IVALL 0-2 CTRL_ALU(5), PRED_PT
+    dq (0x00000000ff00098f | (((%2) & 15) << 12))
+    dq (0x0000000002000000 | (%1))
+%endmacro
+
 ; Shared memory 16/32/128-bit load/store & Ampere LDSM Tensor Core matrix loads:
 ; Verified: LDS R11, [R0+0x4]       => lo=0x00000400000b7984, hi=0x0000620000000800
 ;           STS [R0], R9            => lo=0x0000000900007388, hi=0x001fe80000000800

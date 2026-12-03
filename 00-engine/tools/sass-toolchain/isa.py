@@ -192,6 +192,12 @@ for suffix, size in [(".U8",0), (".S8",1), (".U16",2), ("",4), (".64",5), (".128
     if size >= 2:
         form("LDS" + suffix, 0x984, size << 9, "{D}, [{A}+{O}]")
         form("STS" + suffix, 0x388, size << 9, "[{A}+{O}], {B}")
+for suffix, size in [("",4), (".64",5), (".128",6)]:
+    form("LDG.E" + suffix + ".STRONG.SYS", 0x3f00000981, 0xc1f5100 | size << 9, "{D}, [{A}.64+{O}]")
+    form("STG.E" + suffix + ".STRONG.SYS", 0x986, 0xc11513f | size << 9, "[{A}.64+{O}], {B}")
+form("MEMBAR.ALL.SYS", 0x992, 0xb000, "")
+form("ERRBAR", 0x9ab, 0, "")
+form("CCTL.IVALL", 0xff00098f, 0x2000000, "")
 for transpose, flag in [("M88",0), ("MT88",0x4000)]:
     for width in (2, 4):
         form(f"LDSM.16.{transpose}.{width}", 0x83b, flag | width << 7, "{D}, [{A}+{O}]")

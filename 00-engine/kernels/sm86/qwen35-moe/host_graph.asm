@@ -49,38 +49,35 @@ position: resq 1
 batch: resq 1
 keybuf: resb 128
 layers: resq 64*40
-state_ptrs: resq 64*2
 ssm_bytes: resq 1
 conv_bytes: resq 1
 kv_bytes: resq 1
 temp: resq 1
-; 20 activation buffers (CHUNK * MAX_WIDTH * 4 each)
-sx: resq 1
-sx_norm: resq 1
-sqkv: resq 1
-sz: resq 1
-sa: resq 1
-sb: resq 1
-sconv: resq 1
-sq: resq 1
-sk: resq 1
-sv: resq 1
-sout: resq 1
-snorm: resq 1
-sgate: resq 1
-sup: resq 1
-sdn: resq 1
-sroute: resq 1
-ssroute: resq 1
-sids: resq 1
-sprob: resq 1
-srouted: resq 1
-s_exp_cnt: resq 1
-s_exp_off: resq 1
-s_sorted_tok: resq 1
-s_sorted_slot: resq 1
-s_sorted_prob: resq 1
-s_moe_out: resq 1
+; Multi-GPU Tensor-Parallel + Slot-Parallel MoE geometry
+full_hkey: resq 1
+full_hvalue: resq 1
+full_nhead: resq 1
+full_nkv: resq 1
+full_qwidth: resq 1
+full_kvwidth: resq 1
+full_keywidth: resq 1
+full_valuewidth: resq 1
+full_convwidth: resq 1
+full_vocab: resq 1
+full_topk: resq 1
+dn_groups: resq 1
+vocab_local: resq 1
+topk_local: resq 1
+topk_local_shift: resd 1
+alignb 8
+imma_total_bytes: resq 1
+sharded_weight_bytes: resq 1
+active_sids: resq 1
+active_sprob: resq 1
+active_topk: resq 1
+lm_head_tied: resb 1
+alignb 8
+lm_head_copy: resb tensor_size
 route_deferred: resd 1
 %ifdef GA100_FUSE_DECODE
 shared_gu_done: resd 1
@@ -88,13 +85,6 @@ shared_gu_done: resd 1
 alignb 8
 decode_q_input: resq 1
 imma_input: resq 1
-imma_q: resq 1
-imma_sc: resq 1
-logits: resq 1
-state_va: resq 1
-token_ids_va: resq 1
-rope_va: resq 1
-head_in: resq 1
 kv_at: resq 1
 rope_freq: resd 256
 alignb 64
@@ -298,10 +288,18 @@ graph_init:
     mov [vocab],rcx
     cmp ecx,262144
     ja bad_shape
+    mov byte [lm_head_tied],0
     lea rdi,[lm_name]
     call gg_tensor
     test rax,rax
-    cmovz rax,[embed]
+    jnz .lm_own
+    mov rsi,[embed]
+    lea rdi,[lm_head_copy]
+    mov ecx,tensor_size
+    rep movsb
+    lea rax,[lm_head_copy]
+    mov byte [lm_head_tied],1
+.lm_own:
     mov [lm_head],rax
     REQUIRED final_norm,final_norm_name
 %macro SHAPE 4-5 0
@@ -454,6 +452,316 @@ section .text
     inc r12
     cmp r12,[nlayer]
     jb .layer
+    jmp tp_plan_sharding
+
+; Compute per-rank sharded dimensions, tensor shard kinds, and packed offsets for TP > 1.
+tp_plan_sharding:
+    mov rax,[hkey]
+    mov [full_hkey],rax
+    mov rax,[hvalue]
+    mov [full_hvalue],rax
+    mov rax,[nhead]
+    mov [full_nhead],rax
+    mov rax,[nkv]
+    mov [full_nkv],rax
+    mov rax,[qwidth]
+    mov [full_qwidth],rax
+    mov rax,[kvwidth]
+    mov [full_kvwidth],rax
+    mov rax,[keywidth]
+    mov [full_keywidth],rax
+    mov rax,[valuewidth]
+    mov [full_valuewidth],rax
+    mov rax,[convwidth]
+    mov [full_convwidth],rax
+    mov rax,[vocab]
+    mov [full_vocab],rax
+    mov [vocab_local],rax
+    mov rax,[topk]
+    mov [full_topk],rax
+    mov [topk_local],rax
+    mov qword [dn_groups],1
+    mov qword [imma_total_bytes],0
+    mov ecx,[tp_count]
+    cmp ecx,1
+    jbe .done
+
+    ; Validate divisibility for TP = 2, 4, 8
+    mov rax,[full_hkey]
+    xor edx,edx
+    div rcx
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [hkey],rax
+
+    mov rax,[full_hvalue]
+    xor edx,edx
+    div qword [full_hkey]
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [dn_groups],rax             ; G = full_hvalue / full_hkey (e.g. 2)
+
+    mov rax,[full_hvalue]
+    xor edx,edx
+    div rcx
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [hvalue],rax
+
+    ; Local DeltaNet widths & state sizes
+    mov rax,[hkey]
+    shl rax,7
+    mov [keywidth],rax
+    mov rdx,[hvalue]
+    shl rdx,7
+    mov [valuewidth],rdx
+    lea rax,[rdx+rax*2]
+    mov [convwidth],rax
+    imul rax,12
+    mov [conv_bytes],rax
+    shl rdx,9
+    mov [ssm_bytes],rdx
+
+    ; Local Full-Attention widths, nkv, gqa_shift, kv_bytes
+    mov rax,[full_nhead]
+    xor edx,edx
+    div rcx
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [nhead],rax
+    imul rax,[hdim]
+    mov [qwidth],rax
+
+    mov rax,[full_nkv]
+    cmp rax,rcx
+    jb .nkv_one
+    xor edx,edx
+    div rcx
+    test rdx,rdx
+    jnz bad_shape
+    jmp .nkv_set
+.nkv_one:
+    mov eax,1
+.nkv_set:
+    mov [nkv],rax
+    imul rax,[hdim]
+    mov [kvwidth],rax
+    imul rax,[max_seq]
+    shl rax,2
+    push rcx
+    mov cl,[kv_half]
+    shr rax,cl
+    pop rcx
+    mov [kv_bytes],rax
+
+    mov rax,[nhead]
+    xor edx,edx
+    div qword [nkv]
+    test rdx,rdx
+    jnz bad_shape
+    lea rdx,[rax-1]
+    test rax,rdx
+    jnz bad_shape
+    bsf rax,rax
+    mov [gqa_shift],rax
+
+    ; Vocab sharding
+    mov rax,[full_vocab]
+    xor edx,edx
+    div rcx
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [vocab_local],rax
+
+    ; Slot-parallel MoE sharding (if MoE)
+    cmp qword [experts],0
+    je .tag_tensors
+    mov rax,[full_topk]
+    xor edx,edx
+    div rcx
+    test rax,rax
+    jz bad_shape
+    test rdx,rdx
+    jnz bad_shape
+    mov [topk_local],rax
+    bsf rdx,rax
+    mov [topk_local_shift],edx
+
+.tag_tensors:
+    ; Tag LM head (Kind 5: contiguous row slice)
+    mov rdi,[lm_head]
+    mov dword [rdi+tensor.shard_kind],5
+    mov eax,[vocab_local]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    ; Tag every layer's sharded tensors
+    xor r12d,r12d
+    lea r13,[layers]
+.tag_layer:
+    cmp qword [r13+QKV],0
+    je .tag_full
+
+    ; DeltaNet QKV & CONV (Kind 1)
+    mov rdi,[r13+QKV]
+    mov dword [rdi+tensor.shard_kind],1
+    mov eax,[convwidth]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    mov rdi,[r13+CONV]
+    mov dword [rdi+tensor.shard_kind],1
+    mov eax,[convwidth]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    ; Z, ALPHA, BETA (Kind 2: V-group row slice)
+    mov rdi,[r13+Z]
+    mov dword [rdi+tensor.shard_kind],2
+    mov eax,[valuewidth]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    mov rdi,[r13+ALPHA]
+    mov dword [rdi+tensor.shard_kind],2
+    mov eax,[hvalue]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    mov rdi,[r13+BETA]
+    mov dword [rdi+tensor.shard_kind],2
+    mov eax,[hvalue]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    ; ACOEF, DT (Kind 3: V-group 1D F32 slice)
+    mov rdi,[r13+ACOEF]
+    mov dword [rdi+tensor.shard_kind],3
+    mov eax,[hvalue]
+    mov [rdi+tensor.k],eax
+    shl rax,2
+    mov [rdi+tensor.row],rax
+    mov [rdi+tensor.bytes],rax
+
+    mov rdi,[r13+DT]
+    mov dword [rdi+tensor.shard_kind],3
+    mov eax,[hvalue]
+    mov [rdi+tensor.k],eax
+    shl rax,2
+    mov [rdi+tensor.row],rax
+    mov [rdi+tensor.bytes],rax
+
+    ; SO (Kind 4: V-group column-sliced repack, superblock-aligned check!)
+    mov rdi,[r13+SO]
+    mov dword [rdi+tensor.shard_kind],4
+    mov r8,[dn_groups]
+    mov ecx,[tp_count]
+    imul r8,rcx
+    mov rax,[rdi+tensor.full_row]
+    xor edx,edx
+    div r8
+    test rdx,rdx
+    jnz bad_shape
+    mov rax,[rdi+tensor.full_row]
+    xor edx,edx
+    div rcx
+    mov [rdi+tensor.row],rax
+    mov edx,[valuewidth]
+    mov [rdi+tensor.k],edx
+    mov edx,[rdi+tensor.n]
+    imul rax,rdx
+    mov [rdi+tensor.bytes],rax
+    jmp .tag_next
+
+.tag_full:
+    ; WQ (Kind 5: contiguous row slice [r*2*qwidth .. +2*qwidth))
+    mov rdi,[r13+WQ]
+    mov dword [rdi+tensor.shard_kind],5
+    mov eax,[qwidth]
+    add eax,eax
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    ; WK, WV (Kind 6: KV-head row slice)
+    mov rdi,[r13+WK]
+    mov dword [rdi+tensor.shard_kind],6
+    mov eax,[kvwidth]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    mov rdi,[r13+WV]
+    mov dword [rdi+tensor.shard_kind],6
+    mov eax,[kvwidth]
+    mov [rdi+tensor.n],eax
+    imul rax,[rdi+tensor.row]
+    mov [rdi+tensor.bytes],rax
+
+    ; WO (Kind 7: contiguous column-sliced repack)
+    mov rdi,[r13+WO]
+    mov dword [rdi+tensor.shard_kind],7
+    mov ecx,[tp_count]
+    mov rax,[rdi+tensor.full_row]
+    xor edx,edx
+    div rcx
+    test rdx,rdx
+    jnz bad_shape
+    mov [rdi+tensor.row],rax
+    mov edx,[qwidth]
+    mov [rdi+tensor.k],edx
+    mov edx,[rdi+tensor.n]
+    imul rax,rdx
+    mov [rdi+tensor.bytes],rax
+
+.tag_next:
+    add r13,320
+    inc r12
+    cmp r12,[nlayer]
+    jb .tag_layer
+
+    ; Assign packed 256B-aligned offsets in per-rank VRAM weight slab
+    xor r14d,r14d                   ; cur_off
+    xor r12d,r12d
+    lea r13,[tensor_index]
+.pack_off:
+    cmp r12,[tensor_count]
+    jae .pack_tied
+    add r14,255
+    and r14,~255
+    mov [r13+tensor.offset],r14
+    add r14,[r13+tensor.bytes]
+    add r13,tensor_size
+    inc r12
+    jmp .pack_off
+.pack_tied:
+    cmp byte [lm_head_tied],0
+    je .pack_done
+    add r14,255
+    and r14,~255
+    mov [lm_head_copy+tensor.offset],r14
+    add r14,[lm_head_copy+tensor.bytes]
+.pack_done:
+    add r14,255
+    and r14,~255
+    mov [sharded_weight_bytes],r14
+.done:
     ret
 
 ; Allocate compact exact-sized token-major activation buffers for CHUNK=512
@@ -470,6 +778,51 @@ section .text
 %endmacro
 
 graph_alloc:
+    ; Cache inverse frequencies for partial RoPE ONCE on host.
+    xor ecx,ecx
+.freq_top:
+    cvtsi2ss xmm0,ecx
+    addss xmm0,xmm0
+    cvtsi2ss xmm1,qword [rope_dim]
+    divss xmm0,xmm1
+    movss [temp],xmm0
+    fld dword [temp]
+    fchs
+    fld dword [theta]
+    fyl2x
+    fld st0
+    frndint
+    fxch st1
+    fsub st0,st1
+    f2xm1
+    fld1
+    faddp
+    fscale
+    fstp st1
+    fstp dword [rope_freq+rcx*4]
+    inc ecx
+    lea eax,[rcx*2]
+    cmp rax,[rope_dim]
+    jb .freq_top
+
+    push rbx
+    xor ebx,ebx
+.ga_rank_lp:
+    cmp ebx,[tp_count]
+    jae .ga_ranks_done
+    mov edi,ebx
+    call select_rank
+    call graph_alloc_rank
+    inc ebx
+    jmp .ga_rank_lp
+.ga_ranks_done:
+    xor edi,edi
+    call select_rank
+    pop rbx
+    call clear_state
+    jmp build_decode_graph
+
+graph_alloc_rank:
     push r12
     push r13
     push r14
@@ -550,6 +903,8 @@ graph_alloc:
     ACT_SLOT_BYTES s_sorted_tok,r11
     ACT_SLOT_BYTES s_sorted_slot,r11
     ACT_SLOT_BYTES s_sorted_prob,r11
+    ACT_SLOT_BYTES sids_tp,r11
+    ACT_SLOT_BYTES sprob_tp,r11
     ; Small fixed-size bucketing arrays (s_exp_cnt, s_exp_off: 4096 B each)
     mov [s_exp_cnt],r12
     add r12,4096
@@ -569,9 +924,9 @@ graph_alloc:
     mov rdi,r12
     xor esi,esi
     call alloc_checked
-    ; Rebase all 26 activation/MoE pointers by base VA in RAX
+    ; Rebase all 28 activation/MoE pointers by base VA in RAX
     lea rdi,[sx]
-    mov ecx,26
+    mov ecx,28
 .rebase_act:
     add [rdi],rax
     add rdi,8
@@ -627,38 +982,17 @@ graph_alloc:
     add r14,16
     cmp r12,[nlayer]
     jb .layer
-    ; Cache inverse frequencies for partial RoPE.
-    xor ecx,ecx
-.freq:
-    cvtsi2ss xmm0,ecx
-    addss xmm0,xmm0
-    cvtsi2ss xmm1,qword [rope_dim]
-    divss xmm0,xmm1
-    movss [temp],xmm0
-    fld dword [temp]
-    fchs
-    fld dword [theta]
-    fyl2x
-    fld st0
-    frndint
-    fxch st1
-    fsub st0,st1
-    f2xm1
-    fld1
-    faddp
-    fscale
-    fstp st1
-    fstp dword [rope_freq+rcx*4]
-    inc ecx
-    lea eax,[rcx*2]
-    cmp rax,[rope_dim]
-    jb .freq
-    call clear_state
-    ; Build the persistent graph for the initial context length.
-    jmp build_decode_graph
+    ret
 
 clear_state:
+    push rbx
     mov qword [position],0
+    xor ebx,ebx
+.cs_rank:
+    cmp ebx,[tp_count]
+    jae .cs_done
+    mov edi,ebx
+    call select_rank
     mov rdi,[stage]
     xor eax,eax
     mov rcx,[ssm_bytes]
@@ -687,13 +1021,22 @@ clear_state:
     add r14,16
     cmp r12,[nlayer]
     jb .zero
+    inc ebx
+    jmp .cs_rank
+.cs_done:
+    xor edi,edi
+    call select_rank
+    pop rbx
     ret
 
 %macro Q8_DECODE_WEIGHT 2
     mov %1,[%2+tensor.offset]
     add %1,[weights]
     cmp qword [%2+tensor.imma],0
-    cmovne %1,[%2+tensor.imma]
+    je %%no_imma
+    mov %1,[%2+tensor.imma]
+    add %1,[imma_base]
+%%no_imma:
 %endmacro
 
 ; --- Graph Construction Helpers ---
@@ -752,7 +1095,7 @@ clear_state:
     add [args],rax
     ARG 1,%2
     ARG 2,%3
-    ARG 3,[sids]
+    ARG 3,[active_sids]
     mov eax,[rdx+tensor.k]
     mov [args+32],rax
     mov rcx,[rdx+tensor.row]
@@ -842,6 +1185,42 @@ emit_vec_add:
     mov [grid_y],eax
     ret
 
+; GPU-side multi-rank FP32 AllReduce (+ optional residual add into dst):
+; RDI = src_va (local partial), RSI = dst_va (output/residual), EDX = add_res (0/1).
+emit_allreduce:
+    mov qword [imma_input],0
+    mov qword [decode_q_input],0
+    mov [args+0x00],rdi
+    mov [args+0x08],rsi
+    mov eax,[cur_rank]
+    lea rcx,[g_ar_va]
+    mov rcx,[rcx+rax*8]
+    mov [args+0x10],rcx
+    ARG64_AT 0x18,[ar_seq_va]
+    mov r8,[batch]
+    imul r8,[dim]
+    mov [args+0x20],r8d             ; total_floats = batch * dim
+    ; chunk_floats = ((AR_SLOT_BYTES / 4) / tp_count) & ~1023
+    mov eax,(AR_SLOT_BYTES >> 2)
+    mov ecx,[tp_count]
+    push rdx
+    xor edx,edx
+    div ecx
+    pop rdx
+    and eax,~1023
+    mov [args+0x24],eax             ; chunk_floats
+    mov eax,[cur_rank]
+    mov [args+0x28],eax
+    mov eax,[tp_count]
+    mov [args+0x2c],eax
+    mov [args+0x30],edx             ; add_res
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_allreduce_f32_sm80,1,256,40,1024
+    mov eax,[batch]
+    mov [grid_y],eax
+    ret
+
 ; Fast single-matrix GEMV dispatcher:
 ;   RDI = tensor ptr, RSI = x_va, RDX = y_va, ECX = flags (bit0=add_res, bit1=mul_sig),
 ;   R8  = scale_va (for bit1), R9D = prefer_4w (1 = use 4w when K>=1024 & Q8_0)
@@ -916,6 +1295,7 @@ emit_fast_gemv:
 .quantized:
     mov [args+0x00],r13
     mov rax,[rbx+tensor.imma]
+    add rax,[imma_base]
     mov [args+0x08],rax
     ARG64_AT 0x10,[imma_q]
     ARG64_AT 0x18,[imma_sc]
@@ -1025,7 +1405,9 @@ emit_fast_gemv:
     mov edi,k_gemv_q8_1w
     cmp qword [rbx+tensor.imma],0
     je .q8_layout
-    ARG64_AT 0x00,[rbx+tensor.imma]
+    mov rax,[rbx+tensor.imma]
+    add rax,[imma_base]
+    mov [args+0x00],rax
     mov edi,k_gemv_q8_planar
     cmp qword [batch],1
     jne .q8_layout
@@ -1220,7 +1602,7 @@ emit_fast_gemv:
     ret
 
 ; Compute RoPE cos/sin table in cached host RAM, then burst-stream to WC VRAM [rope_va].
-compute_rope_angles:
+compute_rope_angles_host:
     push rbx
     xor ebx,ebx
     mov rdi,rope_host
@@ -1247,13 +1629,17 @@ compute_rope_angles:
     inc rbx
     cmp rbx,[batch]
     jb .angle_token
-    mov rdx,rdi
-    mov rsi,rope_host
-    sub rdx,rsi
-    mov rdi,[rope_va]
-    call stream_to_gpu
+    mov rax,rdi
+    sub rax,rope_host
     pop rbx
     ret
+
+compute_rope_angles:
+    call compute_rope_angles_host
+    mov rdx,rax
+    mov rsi,rope_host
+    mov rdi,[rope_va]
+    jmp stream_to_gpu
 
 ; ============================================================================
 ; Emit the complete 40-layer forward pass QMDs for current [batch] and
@@ -1266,6 +1652,8 @@ emit_forward_layers:
     push r14
     push r15
     mov r15,rdi                     ; ids_va (state_va or token_ids_va)
+    mov qword [imma_input],0
+    mov qword [decode_q_input],0
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -1551,14 +1939,25 @@ emit_forward_layers:
 .dn_so:
 %endif
 
-    ; ssm_out + fused residual add directly into sx!
+    ; ssm_out: TP=1 adds directly into sx; TP>1 writes sdn + AllReduce #1 into sx!
     mov rdi,[r13+SO]
     mov rsi,[snorm]
     mov rdx,[sx]
-    mov ecx,1                       ; flags = add_res
+    mov ecx,1
+    cmp dword [tp_count],1
+    jbe .so_emit
+    mov rdx,[sdn]
+    xor ecx,ecx
+.so_emit:
     xor r8d,r8d
     xor r9d,r9d                     ; 1-warp/row (zero BAR.SYNC, 512 CTAs)
     call emit_fast_gemv
+    cmp dword [tp_count],1
+    jbe .ffn
+    mov rdi,[sdn]
+    mov rsi,[sx]
+    mov edx,1
+    call emit_allreduce
     jmp .ffn
 
 .attention:
@@ -1793,14 +2192,25 @@ emit_forward_layers:
 
 .fa_wo:
 
-    ; WO + fused residual add directly into sx!
+    ; WO: TP=1 adds directly into sx; TP>1 writes sdn + AllReduce #1 into sx!
     mov rdi,[r13+WO]
     mov rsi,[snorm]
     mov rdx,[sx]
-    mov ecx,1                       ; flags = add_res
+    mov ecx,1
+    cmp dword [tp_count],1
+    jbe .wo_emit
+    mov rdx,[sdn]
+    xor ecx,ecx
+.wo_emit:
     xor r8d,r8d
     xor r9d,r9d                     ; 1-warp/row (zero BAR.SYNC)
     call emit_fast_gemv
+    cmp dword [tp_count],1
+    jbe .ffn
+    mov rdi,[sdn]
+    mov rsi,[sx]
+    mov edx,1
+    call emit_allreduce
 
 .ffn:
     ; Post-attention RMSNorm: sx -> sx_norm
@@ -1891,6 +2301,11 @@ emit_forward_layers:
     ; 1. Fused Router (256 rows) + Shared-Expert Gate (1 row) in ONE QMD for decode;
     ;    for prefill (batch >= 16), dispatch HMMA F32 GEMM for ROUTER!
 %ifdef GA100_FUSE_DECODE
+    cmp dword [tp_count],1
+    jbe .moe_rsgu_rank_ok
+    cmp dword [cur_rank],0
+    jne .moe_not_rsgu
+.moe_rsgu_rank_ok:
     cmp qword [batch],1
     jne .moe_not_rsgu
     cmp dword [dim],2048
@@ -1925,8 +2340,12 @@ emit_forward_layers:
     add r9,r8
     mov [args+0x20],r9              ; w_srouter
     ARG64_AT 0x28,[ssroute]
-    ARG64_AT 0x30,[rcx+tensor.imma] ; w_sg_imma
-    ARG64_AT 0x38,[rdx+tensor.imma] ; w_su_imma
+    mov r9,[rcx+tensor.imma]
+    add r9,[imma_base]
+    mov [args+0x30],r9              ; w_sg_imma
+    mov r9,[rdx+tensor.imma]
+    add r9,[imma_base]
+    mov [args+0x38],r9              ; w_su_imma
     ARG64_AT 0x40,[sgate]
     ARG64_AT 0x48,[imma_q]
     ARG64_AT 0x50,[imma_sc]
@@ -2012,6 +2431,8 @@ emit_forward_layers:
     ARG32_AT 0x20,[expert_scale]
     mov dword [grid_y],1
     mov dword [grid_z],1
+    cmp dword [tp_count],1
+    ja .router_general
     cmp qword [batch],1
     jne .router_general
     cmp qword [experts],256
@@ -2053,6 +2474,38 @@ emit_forward_layers:
     ARG 5,[expert_scale]
     OP k_moe_router_topk_sm86,1
 .moe_gu:
+    mov rax,[sids]
+    mov [active_sids],rax
+    mov rax,[sprob]
+    mov [active_sprob],rax
+    mov rax,[topk]
+    mov [active_topk],rax
+    cmp dword [tp_count],1
+    jbe .moe_slots_ready
+    ; Slot-parallel MoE compaction: select ONLY slots s % TP == cur_rank
+    ARG64_AT 0x00,[sids]
+    ARG64_AT 0x08,[sprob]
+    ARG64_AT 0x10,[sids_tp]
+    ARG64_AT 0x18,[sprob_tp]
+    mov rax,[batch]
+    imul rax,[topk_local]
+    mov [args+0x20],eax             ; total_local
+    ARG32_AT 0x24,[full_topk]
+    ARG32_AT 0x28,[topk_local_shift]
+    ARG32_AT 0x2c,[tp_shift]
+    ARG32_AT 0x30,[cur_rank]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    lea rsi,[rax+127]
+    shr rsi,7
+    OP_EX k_moe_slice_slots_sm80,rsi,128,24,1024
+    mov rax,[sids_tp]
+    mov [active_sids],rax
+    mov rax,[sprob_tp]
+    mov [active_sprob],rax
+    mov rax,[topk_local]
+    mov [active_topk],rax
+.moe_slots_ready:
     ; Check if Grouped MoE Tensor Core HMMA Prefill applies!
     ; Conditions: batch >= 16, experts <= 256, topk in [1..32],
     ;             EG & EU are Q4_K (12), ED is Q5_K (13), ffwidth % 256 == 0, dim % 256 == 0.
@@ -2084,8 +2537,8 @@ emit_forward_layers:
     ; === MILESTONE B2: Parallel 64-CTA VOTE+POPC Bucketing + Grouped MoE HMMA Prefill ===
     ; 2a-1. Parallel 1-warp/expert histogram -> s_exp_cnt
     mov rbx,[batch]
-    imul rbx,[topk]                 ; rbx = total_slots (preserved across OP_EX!)
-    ARG64_AT 0x00,[sids]
+    imul rbx,[active_topk]          ; rbx = total_slots (preserved across OP_EX!)
+    ARG64_AT 0x00,[active_sids]
     ARG64_AT 0x08,[s_exp_cnt]
     mov [args+0x10],ebx             ; total_slots
     ARG32_AT 0x14,[experts]
@@ -2103,8 +2556,8 @@ emit_forward_layers:
     OP_EX k_moe_bucket_p2_scan,1,256,32,2048
 
     ; 2a-3. Parallel 1-warp/expert deterministic VOTE+POPC scatter
-    ARG64_AT 0x00,[sids]
-    ARG64_AT 0x08,[sprob]
+    ARG64_AT 0x00,[active_sids]
+    ARG64_AT 0x08,[active_sprob]
     ARG64_AT 0x10,[s_exp_cnt]
     ARG64_AT 0x18,[s_exp_off]
     ARG64_AT 0x20,[s_sorted_tok]
@@ -2112,8 +2565,8 @@ emit_forward_layers:
     ARG64_AT 0x30,[s_sorted_prob]
     mov [args+0x38],ebx             ; total_slots
     ARG32_AT 0x3c,[experts]
-    ARG32_AT 0x40,[topk]
-    mov rcx,[topk]
+    ARG32_AT 0x40,[active_topk]
+    mov rcx,[active_topk]
     xor eax,eax
     cmp rcx,2
     jb .bk_magic_ok
@@ -2145,7 +2598,7 @@ emit_forward_layers:
     mov r9,[rbx+tensor.row]
     mov [args+0x40],r9d
     mov eax,[batch]
-    imul eax,[topk]
+    imul eax,[active_topk]
     shr eax,6
     add eax,[experts]
     mov [grid_y],eax
@@ -2177,7 +2630,7 @@ emit_forward_layers:
     mov r9,[rcx+tensor.row]
     mov [args+0x40],r9d
     mov eax,[batch]
-    imul eax,[topk]
+    imul eax,[active_topk]
     shr eax,6
     add eax,[experts]
     mov [grid_y],eax
@@ -2195,18 +2648,25 @@ emit_forward_layers:
     cmove edi,eax
     call launch_ex
 
-    ; 2e. Deterministic 128-bit Vectorized Scatter-Add: sx += sum_r s_moe_out[b*topk+r]
-    ARG64_AT 0x00,[sx]
+    ; 2e. Deterministic 128-bit Scatter-Add (TP=1 -> sx) or Scatter-Sum (TP>1 -> srouted)
+    mov rax,[sx]
+    mov edi,k_moe_scatter_add
+    cmp dword [tp_count],1
+    jbe .msa_go
+    mov rax,[srouted]
+    mov edi,k_moe_scatter_sum_sm80
+.msa_go:
+    mov [args+0x00],rax
     ARG64_AT 0x08,[s_moe_out]
     ARG32_AT 0x10,[dim]
-    ARG32_AT 0x14,[topk]
+    ARG32_AT 0x14,[active_topk]
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
     mov rsi,[dim]
     add rsi,511
     shr rsi,9
-    OP_EX k_moe_scatter_add,rsi,128,32,0x400
+    OP_EX edi,rsi,128,32,0x400
     jmp .moe_shared
 
 .moe_decode_gu:
@@ -2237,8 +2697,8 @@ emit_forward_layers:
     ARG32_AT 0x20,[rax+tensor.row]
     WEIGHT_VA 0x28,[r13+EU]
     ARG64_AT 0x30,[imma_sc]
-    ARG64_AT 0x38,[sids]
-    mov eax,[topk]
+    ARG64_AT 0x38,[active_sids]
+    mov eax,[active_topk]
     mov [grid_y],eax
     mov rsi,[ffwidth]
     add rsi,3
@@ -2271,11 +2731,11 @@ emit_forward_layers:
     mov [args+0x30],r9d
     ARG64_AT 0x10,[sx_norm]
     ARG64_AT 0x18,[sup]
-    ARG64_AT 0x20,[sids]
+    ARG64_AT 0x20,[active_sids]
     ARG32_AT 0x28,[ffwidth]
     ARG32_AT 0x2c,[dim]
-    ARG32_AT 0x34,[topk]
-    mov eax,[topk]
+    ARG32_AT 0x34,[active_topk]
+    mov eax,[active_topk]
     mov [grid_y],eax
     mov eax,[batch]
     mov [grid_z],eax
@@ -2300,13 +2760,13 @@ emit_forward_layers:
     mov rax,[rdx+tensor.offset]
     add rax,[weights]
     mov [args+80],rax
-    GEMV [r13+EG],[sx_norm],[sup],[topk],1,1,expert_gate_up_types
+    GEMV [r13+EG],[sx_norm],[sup],[active_topk],1,1,expert_gate_up_types
     jmp .moe_down
 .mixed_gate_up:
-    GEMV [r13+EG],[sx_norm],[sgate],[topk],1,1
-    GEMV [r13+EU],[sx_norm],[sup],[topk],1,1
+    GEMV [r13+EG],[sx_norm],[sgate],[active_topk],1,1
+    GEMV [r13+EU],[sx_norm],[sup],[active_topk],1,1
     mov rax,[ffwidth]
-    imul rax,[topk]
+    imul rax,[active_topk]
     mov [temp],rax
     VECTOR k_swiglu,[sup],[sgate],[sup],[temp],[temp]
 
@@ -2325,13 +2785,20 @@ emit_forward_layers:
     mov r9,[rax+tensor.row]
     mov [args+0x30],r9d
     ARG64_AT 0x08,[sup]
-    ARG64_AT 0x10,[sx]              ; add_res=1 directly into sx!
-    ARG64_AT 0x18,[sids]
-    ARG64_AT 0x20,[sprob]
+    mov r9,[sx]
+    mov edx,1
+    cmp dword [tp_count],1
+    jbe .md_dst_ok
+    mov r9,[srouted]
+    xor edx,edx
+.md_dst_ok:
+    mov [args+0x10],r9
+    ARG64_AT 0x18,[active_sids]
+    ARG64_AT 0x20,[active_sprob]
     ARG32_AT 0x28,[dim]
     ARG32_AT 0x2c,[ffwidth]
-    ARG32_AT 0x34,[topk]
-    mov dword [args+0x38],1         ; add_res = 1!
+    ARG32_AT 0x34,[active_topk]
+    mov [args+0x38],edx             ; add_res = 1 (TP=1) or 0 (TP>1 -> srouted)
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -2344,6 +2811,8 @@ emit_forward_layers:
     cmp dword [rcx+tensor.type],12
     cmove edi,eax
 %ifdef GA100_FUSE_DECODE
+    cmp dword [tp_count],1
+    ja .dn_not_shared
     cmp edi,k_moe_down_q5k_accum
     jne .dn_not_shared
     cmp qword [batch],1
@@ -2357,7 +2826,9 @@ emit_forward_layers:
     jne .dn_not_shared
     cmp qword [rax+tensor.imma],0
     je .dn_not_shared
-    ARG64_AT 0x40,[rax+tensor.imma] ; w_sd_imma (c0[0x1a0])
+    mov rax,[rax+tensor.imma]
+    add rax,[imma_base]
+    mov [args+0x40],rax             ; w_sd_imma (c0[0x1a0])
     ARG64_AT 0x48,[sgate]           ; sgate_va  (c0[0x1a8])
     ARG64_AT 0x50,[ssroute]         ; ssroute   (c0[0x1b0])
     OP_EX k_moe_down_q5k_shared512,rsi,128,64,1024
@@ -2371,8 +2842,10 @@ emit_forward_layers:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
-    ARG 10,[sprob]
-    GEMV [r13+ED],[sup],[srouted],[topk],[topk],1,expert_down_types
+    ARG 10,[active_sprob]
+    GEMV [r13+ED],[sup],[srouted],[active_topk],[active_topk],1,expert_down_types
+    cmp dword [tp_count],1
+    ja .moe_shared
     mov rcx,[dim]
     imul rcx,[batch]
     mov rdi,[sx]
@@ -2381,6 +2854,11 @@ emit_forward_layers:
     call emit_vec_add
 
 .moe_shared:
+    cmp dword [tp_count],1
+    jbe .moe_shared_go
+    cmp dword [cur_rank],0
+    jne .moe_allreduce              ; Ranks 1..TP-1 skip Shared Expert completely!
+.moe_shared_go:
 %ifdef PROFILE_QMD
     mov dword [profile_group],0x80000000
 %endif
@@ -2426,8 +2904,11 @@ emit_forward_layers:
     mov rax,[rax+tensor.imma]
     test rax,rax
     jz .sh_float
+    add rax,[imma_base]
     mov [args+0x00],rax
-    ARG64_AT 0x28,[rbx+tensor.imma]
+    mov rax,[rbx+tensor.imma]
+    add rax,[imma_base]
+    mov [args+0x28],rax
     ARG64_AT 0x70,[imma_q]
     ARG64_AT 0x78,[imma_sc]
     OP_EX k_shared_gu_q8_dp4a,[sharedwidth],128,48,1024
@@ -2467,14 +2948,26 @@ emit_forward_layers:
     VECTOR k_swiglu,[sup],[sgate],[sgate],[temp],[temp]
 
 .sh_down:
-    ; 5. Shared Expert Down * sigmoid(ssroute) + fused residual add directly into sx!
+    ; 5. Shared Expert Down * sigmoid(ssroute) + residual add into sx (TP=1) or srouted (TP>1 rank 0)
     mov rdi,[r13+SD]
     mov rsi,[sgate]
     mov rdx,[sx]
+    cmp dword [tp_count],1
+    jbe .sh_dn_go
+    mov rdx,[srouted]
+.sh_dn_go:
     mov ecx,3                       ; flags = add_res | mul_sigmoid(ssroute)!
     mov r8,[ssroute]
     xor r9d,r9d                     ; K=512 -> 1-warp/row 2-stage pipelined!
     call emit_fast_gemv
+
+.moe_allreduce:
+    cmp dword [tp_count],1
+    jbe .next_layer
+    mov rdi,[srouted]
+    mov rsi,[sx]
+    mov edx,1
+    call emit_allreduce
 
 .next_layer:
 %ifdef PROFILE_QMD
@@ -2498,6 +2991,8 @@ emit_project_head:
     mov qword [batch],1
     mov dword [grid_y],1
     mov dword [grid_z],1
+    mov qword [imma_input],0
+    mov qword [decode_q_input],0
     mov rsi,[final_norm]
     mov rdx,[snorm]
     mov ecx,1
@@ -2515,18 +3010,115 @@ emit_argmax:
     mov dword [grid_z],1
     ARG64_AT 0x00,[logits]
     ARG64_AT 0x08,[sgate]
-    ARG32_AT 0x10,[vocab]
+    ARG32_AT 0x10,[vocab_local]
     OP_EX k_argmax_fast_p1,128,256,32,1024
     ARG64_AT 0x00,[sgate]
+    cmp dword [tp_count],1
+    ja .am_tp
     mov rax,[state_va]
     add rax,12
     mov [args+0x08],rax
     mov dword [args+0x10],128
     OP_EX k_argmax_fast_p2,1,128,32,1024
     ret
+.am_tp:
+    mov ecx,[cur_rank]
+    lea rax,[g_ar_sys_va]
+    mov rax,[rax+rcx*8]
+    add rax,AR_ARGMAX_OFF
+    mov rdx,rcx
+    shl rdx,6
+    add rax,rdx
+    mov [args+0x08],rax             ; g_ar_sys_va[r] + AR_ARGMAX_OFF + r*64
+    mov dword [args+0x10],128
+    mov eax,[vocab_local]
+    imul eax,ecx
+    mov [args+0x14],eax             ; vocab_base = rank * vocab_local
+    OP_EX k_argmax_p2_tp_sm80,1,128,32,1024
+    ret
 
-; Build a reusable single-submit graph for the current attention geometry.
+; Return global winning token ID in EAX (reduces across TP ranks on CPU in ~10ns).
+reduce_tp_argmax:
+    cmp dword [tp_count],1
+    ja .red_tp
+    mov rdx,[state_va]
+    mov eax,[rdx+12]
+    ret
+.red_tp:
+    lfence
+    mov r8,[g_ar_cpu]
+    add r8,AR_ARGMAX_OFF
+    movss xmm0,[r8]                 ; best_val = rank 0 val
+    mov eax,[r8+4]                  ; best_id  = rank 0 global_id
+    mov ecx,1
+.red_lp:
+    cmp ecx,[tp_count]
+    jae .red_done
+    mov rdx,rcx
+    shl rdx,6
+    movss xmm1,[r8+rdx]
+    ucomiss xmm1,xmm0
+    jbe .red_next                   ; strict > breaks ties by ascending rank/token ID
+    movaps xmm0,xmm1
+    mov eax,[r8+rdx+4]
+.red_next:
+    inc ecx
+    jmp .red_lp
+.red_done:
+    ret
+
+; Gather full [0..vocab) FP32 logits into a host-readable buffer -> returns RAX = host ptr.
+gather_logits_to_host:
+    cmp dword [tp_count],1
+    ja .gl_tp
+    mov rdi,[stage]
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov rax,[stage]
+    ret
+.gl_tp:
+    push rbx
+    push r12
+    mov r12,[vocab_local]
+    shl r12,2                       ; bytes per rank
+    xor ebx,ebx
+.gl_lp:
+    cmp ebx,[tp_count]
+    jae .gl_done
+    mov edi,ebx
+    call select_rank
+    lea rdi,[g_ar_sys_va]
+    mov rdi,[rdi+rbx*8]
+    add rdi,AR_LOGITS_OFF
+    mov rax,rbx
+    imul rax,r12
+    add rdi,rax
+    mov rsi,[logits]
+    mov rdx,r12
+    call gpu_dma_copy
+    inc ebx
+    jmp .gl_lp
+.gl_done:
+    xor edi,edi
+    call select_rank
+    lfence
+    mov rax,[g_ar_cpu]
+    add rax,AR_LOGITS_OFF
+    pop r12
+    pop rbx
+    ret
+
+; Build reusable persistent decode QMD graph across ALL TP ranks.
 build_decode_graph:
+    push rbx
+    xor ebx,ebx
+.bdg_lp:
+    cmp ebx,[tp_count]
+    jae .bdg_done
+    mov edi,ebx
+    call select_rank
     cmp qword [position],1024
     setae byte [dec_long]
     mov rax,[dec_pool]
@@ -2543,9 +3135,15 @@ build_decode_graph:
     call bake_decode_pool
     mov rax,[qmd_pool]
     mov [target_pool],rax
+    inc ebx
+    jmp .bdg_lp
+.bdg_done:
+    xor edi,edi
+    call select_rank
+    pop rbx
     ret
 
-; Fast single-token decode + argmax in ONE BAR0 doorbell ring!
+; Fast single-token decode + argmax across ALL TP ranks in ONE BAR0 doorbell ring/rank!
 ; EDI = input token ID -> returns EAX = next greedy token ID.
 decode_step_and_head:
     mov eax,edi
@@ -2555,22 +3153,43 @@ decode_step_and_head:
     inc rcx
     cmp rcx,[max_seq]
     ja .capacity
+    push rbx
+    push r12
+    push r13
+    mov r12d,eax                    ; token_id
+    mov qword [batch],1
+    call compute_rope_angles_host
+    mov r13,rax                     ; rope_bytes
+    xor ebx,ebx
+.dsh_prep:
+    cmp ebx,[tp_count]
+    jae .dsh_go
+    mov edi,ebx
+    call select_rank
     mov rdx,[state_va]
-    mov [rdx],eax                   ; state[0] = token_id
+    mov [rdx],r12d                  ; state[0] = token_id
     mov ecx,[position]
     mov [rdx+4],ecx                 ; state[4] = start_pos
     mov dword [rdx+8],1             ; state[8] = batch = 1
-    mov qword [batch],1
-    call compute_rope_angles
+    mov rdi,[rope_va]
+    lea rsi,[rope_host]
+    mov rdx,r13
+    call stream_to_gpu
+    mov rax,[sx]
+    mov [head_in],rax
+    inc ebx
+    jmp .dsh_prep
+.dsh_go:
+    xor edi,edi
+    call select_rank
     sfence
     mov edi,1                       ; run full forward + head + argmax!
     call run_decode_pool
     inc qword [position]
-    mov rax,[sx]
-    mov [head_in],rax
-    mov rdx,[state_va]
-    mov eax,[rdx+12]                ; winning token ID from GPU!
-    ret
+    pop r13
+    pop r12
+    pop rbx
+    jmp reduce_tp_argmax
 .capacity:
     lea rdi,[seq_err]
     jmp fatal
@@ -2603,22 +3222,46 @@ forward:
     jne .dynamic_batch
 %endif
     ; Fast path: single-token forward via pre-baked persistent dec_pool!
-    mov eax,[rsi]
+    push rbx
+    push r12
+    push r13
+    mov r12d,[rsi]                  ; token_id
+    call compute_rope_angles_host
+    mov r13,rax
+    xor ebx,ebx
+.f1_prep:
+    cmp ebx,[tp_count]
+    jae .f1_go
+    mov edi,ebx
+    call select_rank
     mov rdx,[state_va]
-    mov [rdx],eax                   ; state[0] = token_id
+    mov [rdx],r12d
     mov ecx,[position]
-    mov [rdx+4],ecx                 ; state[4] = start_pos
+    mov [rdx+4],ecx
     mov dword [rdx+8],1
-    call compute_rope_angles
+    mov rdi,[rope_va]
+    lea rsi,[rope_host]
+    mov rdx,r13
+    call stream_to_gpu
+    mov rax,[sx]
+    mov [head_in],rax
+    inc ebx
+    jmp .f1_prep
+.f1_go:
+    xor edi,edi
+    call select_rank
     sfence
     xor edi,edi                     ; forward only (head_in = sx)
     call run_decode_pool
     inc qword [position]
-    mov rax,[sx]
-    mov [head_in],rax
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 .dynamic_batch:
+    cmp dword [tp_count],1
+    ja .dynamic_tp
     mov rdi,[token_ids_va]
     mov rcx,rdx
     rep movsd
@@ -2646,23 +3289,113 @@ forward:
     add rax,[sx]
     mov [head_in],rax
     jmp flush_graph
+
+.dynamic_tp:
+    push rbx
+    push r12
+    push r13
+    mov r12,rsi                     ; host token_ids ptr
+    call compute_rope_angles_host
+    mov r13,rax                     ; rope_bytes
+    xor ebx,ebx
+.dtp_lp:
+    cmp ebx,[tp_count]
+    jae .dtp_kick
+    mov edi,ebx
+    call select_rank
+    mov rdi,[token_ids_va]
+    mov rsi,r12
+    mov rcx,[batch]
+    rep movsd
+    mov rdx,[state_va]
+    mov ecx,[position]
+    mov [rdx+4],ecx
+    mov eax,[batch]
+    mov [rdx+8],eax
+    mov rdi,[rope_va]
+    lea rsi,[rope_host]
+    mov rdx,r13
+    call stream_to_gpu
+    sfence
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    mov qword [pending],0
+    mov rdi,[token_ids_va]
+    call emit_forward_layers
+    mov rax,[batch]
+    dec rax
+    imul rax,[dim]
+    shl rax,2
+    add rax,[sx]
+    mov [head_in],rax
+    call stage_rank_graph
+    inc ebx
+    jmp .dtp_lp
+.dtp_kick:
+    call kick_and_wait_all_ranks
+    mov rax,[batch]
+    add [position],rax
+    pop r13
+    pop r12
+    pop rbx
+    ret
 .capacity:
     lea rdi,[seq_err]
     jmp fatal
 
+; Execute vocab-sharded head (+ optional argmax if EDI=1) across ALL TP ranks.
+run_head_tp:
+    push rbx
+    push r12
+    mov r12d,edi
+    xor ebx,ebx
+.rh_lp:
+    cmp ebx,[tp_count]
+    jae .rh_kick
+    mov edi,ebx
+    call select_rank
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    mov qword [pending],0
+    mov rdi,[head_in]
+    call emit_project_head
+    test r12d,r12d
+    jz .rh_stage
+    call emit_argmax
+.rh_stage:
+    call stage_rank_graph
+    inc ebx
+    jmp .rh_lp
+.rh_kick:
+    call kick_and_wait_all_ranks
+    pop r12
+    pop rbx
+    ret
+
 project_head:
+    cmp dword [tp_count],1
+    ja .ph_tp
     mov rax,[qmd_pool]
     mov [target_pool],rax
     mov rdi,[head_in]
     jmp emit_project_head
+.ph_tp:
+    xor edi,edi
+    jmp run_head_tp                 ; leaves pending=0 so caller's flush_graph is a clean no-op
 
 greedy_head:
+    cmp dword [tp_count],1
+    ja .gh_tp
     call project_head
     call emit_argmax
     call flush_graph
     mov rdx,[state_va]
     mov eax,[rdx+12]
     ret
+.gh_tp:
+    mov edi,1
+    call run_head_tp
+    jmp reduce_tp_argmax
 
 ; Preserve the tensor pointers across the quantizer for multi-projection decode.
 quant_multi_input:
@@ -2703,6 +3436,11 @@ emit_decode_quant:
 
 ; Each IMMA row holds K signed bytes followed by K/32 FP16 scales.
 prepare_imma_weights:
+    mov r15,[imma_total_bytes]
+    test r15,r15
+    jnz .alloc_slab
+    cmp dword [cur_rank],0
+    jne .done
     xor r12d,r12d
     xor r15d,r15d
     mov r13,tensor_index
@@ -2719,7 +3457,7 @@ prepare_imma_weights:
     cmp dword [rax+8],'blk.'
     jne .next
     inc r15
-    mov [r13+tensor.imma],r15       ; offset plus one distinguishes first tensor
+    mov [r13+tensor.imma],r15       ; relative offset + 1 (reusable across all TP ranks!)
     dec r15
     add r15,[r13+tensor.bytes]
 .next:
@@ -2727,22 +3465,26 @@ prepare_imma_weights:
     inc r12
     cmp r12,[tensor_count]
     jb .size
+    mov [imma_total_bytes],r15
     test r15,r15
     jz .done
+.alloc_slab:
     mov rdi,r15
     xor esi,esi
     call alloc_checked
     mov r14,rax
+    dec rax
+    mov [imma_base],rax             ; so [t+tensor.imma] + [imma_base] == rank_va!
     mov rax,[qmd_pool]
     mov [target_pool],rax
+    mov qword [pending],0
     xor r12d,r12d
     mov r13,tensor_index
 .pack:
     mov rax,[r13+tensor.imma]
     test rax,rax
     jz .advance
-    lea rax,[r14+rax-1]
-    mov [r13+tensor.imma],rax
+    add rax,[imma_base]
     mov [args+0x00],rax
     mov rax,[r13+tensor.offset]
     add rax,[weights]
@@ -2760,6 +3502,6 @@ prepare_imma_weights:
     inc r12
     cmp r12,[tensor_count]
     jb .pack
-    call flush_graph
+    call flush_rank_graph
 .done:
     ret

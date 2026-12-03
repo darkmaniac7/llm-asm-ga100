@@ -385,13 +385,9 @@ dump_logits:
     call prefill_ids
     call project_head
     call flush_graph
-    mov rdi,[stage]
-    mov rsi,[logits]
-    mov rdx,[vocab]
-    shl rdx,2
-    call gpu_dma_copy
+    call gather_logits_to_host
     mov edi,1
-    mov rsi,[stage]
+    mov rsi,rax
     mov rdx,[vocab]
     shl rdx,2
     call sys_write_all

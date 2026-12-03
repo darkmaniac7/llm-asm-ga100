@@ -44,7 +44,7 @@ def operands(ins):
         if not load and not store:
             widths["C"] = 2
     if load or store:
-        width = 4 if name.endswith(".128") else 2 if name.endswith(".64") else 1
+        width = 4 if ".128" in name else 2 if ".64" in name else 1
         if name.startswith("LDSM."):
             width = int(name.split(".")[-1])
         widths["B" if store else "D"] = width
