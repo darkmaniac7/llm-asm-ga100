@@ -3,7 +3,7 @@
 # llm-asm-ga100
 
 **Pure x86-64 NASM + hand-assembled NVIDIA Ampere GA100 (`SM80`) & GA10x (`SM86`) multi-GPU SASS LLM inference engine.**  
-*Zero `libcuda.so`. Zero `cuBLAS`. Zero `NCCL`. Zero `libc`. `508 KiB` static ELF running `Qwen3.5-35B-A3B` at `302` to `356 tok/s` single-GPU and up to `402.2 tok/s` (TP2), `381.7 tok/s` (TP4, `2.98x` CUDA `llama.cpp`), and `303.1 tok/s` (TP8, `640 GiB`) on A100 80GB PCIe and CMP 170HX.*
+*Zero `libcuda.so`. Zero `cuBLAS`. Zero `NCCL`. Zero `libc`. `539 KiB` static ELF running `Qwen3.5-35B-A3B` at `302` to `356 tok/s` single-GPU and up to `417.2 tok/s` / `6,487 tok/s` prefill (TP2 Push-Only BAR1 P2P), `403.3 tok/s` / `5,031 tok/s` prefill (TP4), and `300.2 tok/s` / `4,587 tok/s` prefill (TP8, `640 GiB`, `6.43x` over naive All-to-All) on A100 80GB PCIe and CMP 170HX.*
 
 [Quick Start](#quick-build--run-archsm80) · [Multi-GPU Benchmarks](#single-gpu--multi-gpu-benchmarks) · [8-Card P2P, NCCL & A100 ECC](#8-card-ga100-640-gib-p2p-nccl--flashed-a100-ecc--oc) · [Porting Guide](00-engine/PORTING_GA100.md) · [Upstream PR #109](https://github.com/alesha-pro/llm.asm/pull/109) · [MIT License](LICENSE)
 
@@ -23,18 +23,18 @@ This repository extends [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm
   - `GA100_DELTA_1W`: 1-warp/CTA (`block_x=32`) `k_delta128_prefill` eliminating tail waves across 108 to 128 SM GA100 GPUs.
   - `GA100_Q8_PIPE`: 2-stage software-pipelined `k_gemv_q8_dp4a` (~`1,500 GB/s` effective HBM2e).
   - `GA100_FUSE_DECODE`: eliminates `160` dependent QMD launches per decode token on 40-layer MoE models.
-- **Multi-GPU `TP2` / `TP4` / `TP8` Turbo-v2 (`508 KiB` static ELF, zero `NCCL`, zero `libcuda.so`):**
-  - **32-CTA multi-SM pipelined prefill AllReduce (`k_allreduce_prefill_sm80`):** independent per-CTA coherent sysmem flag lines with `STG.E.128.STRONG.SYS` and `WARPSYNC 0xffffffff`.
-  - **Fused 1-shot decode `AllReduce + Residual + RMSNorm + Q8_1 Quant` (`k_allreduce_norm_quant256_sm80`):** eliminates `80` QMDs/tok, `CCTL.IVALL`, and redundant local HBM re-reads. Default FP32 wire preserves strict lossless parity (`argmax` exact across TP2/TP4/TP8); opt-in `--ar-bf16` halves wire payloads to `4 KiB` using pure-ALU `PRMT` BF16 packing.
-  - **Fused TP MoE (`k_moe_gate_up_dp4a_topk_tp` + `k_moe_down_q5k_shared512_tp`):** Warp-0 top-8 + softmax + slot slicing (`-80` QMDs/tok) and Rank-0 shared-expert fusion (`-40` QMDs/tok), totaling **`-200` QMDs/tok eliminated** across 40 layers.
-  - **Universal coherent sysmem + optional `--p2p` BAR1 push-mesh:** NUMA-local coherent sysmem works across homogeneous A100, homogeneous CMP 170HX, and mixed A100+CMP topologies (including cross-NUMA 8-GPU `640 GiB`), with opt-in `--p2p` for homogeneous PHB pairs.
+- **Multi-GPU `TP2` / `TP4` / `TP8` Turbo-v3 (`539 KiB` static ELF, zero `NCCL`, zero `libcuda.so`, zero `numactl`):**
+  - **Auto-NUMA `64 MiB` coherent sysmem + 2-level hierarchical prefill (`k_allreduce_prefill_hier_sm80`):** automatically binds each socket buffer to the GPU PCIe `numa_node` via `SYS_set_mempolicy(MPOL_BIND)`, fits full `pp512` in a single chunk across 64 CTAs, uses Owner-CTA Reduce-Scatter + AllGather on TP4, and reduces socket-0 (`0..3`) and socket-1 (`4..7`) locally on TP8 before merging only the socket owners across xGMI (`16x` less cross-NUMA traffic in FP32, `32x` less with `--ar-bf16`).
+  - **True Push-Only BAR1 P2P Mesh (`--p2p`, `k_allreduce_prefill_p2p_sm80` + `k_allreduce_norm_quant256_p2p_sm80`):** contiguous `tp x 32 MiB` per-rank local HBM2e receive mailboxes with zero remote PCIe reads and an automatic `NV2080_CTRL_CMD_BUS_GET_PCI_INFO` mixed-GPU safety guard that falls back cleanly to coherent sysmem if A100 (`0x20B5`) and CMP 170HX (`0x20C2`) cards are mixed.
+  - **Fused 1-shot Dual-NUMA decode `AllReduce + Residual + RMSNorm + Q8_1 Quant` + Fused TP MoE:** eliminates `200` QMDs/tok across 40 layers; default FP32 wire and opt-in `--ar-bf16` pure-ALU `PRMT` wire both preserve exact `32/32` greedy token parity vs TP1 across all TP2, TP4, and TP8 configs (bit-for-bit identical between sysmem and BAR1 P2P).
+  - **Live multi-GPU OpenAI HTTP/SSE Server (`49 KiB` `asm-llm-server` + `qwen35 --serve-abi`):** serves `/v1/models` and streaming `/v1/chat/completions` directly across TP2 (`27.7 ms` warm TTFT, `358.4 tok/s`), TP4 (`29.0 ms` TTFT, `340.7 tok/s`), and TP8 (`33.0 ms` TTFT, `276.3 tok/s`) with dynamic per-request temperature.
 - **Per-arch build isolation & zero `SM86` impact:** `ARCH=sm80` builds into `build-sm80/` while default `ARCH=sm86` builds into `build/`, keeping default SM86 `.text`/`.rodata`/`.data` sections byte-for-byte identical to upstream.
 
 ---
 
 ### Single-GPU & Multi-GPU Benchmarks
 
-Measured on `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`) on a dual AMD EPYC 7302 8x GA100 (`640 GiB`, `984 SMs`, 2x native flashed A100 80GB PCIe + 6x CMP 170HX 80GB) chassis with exact PCI device matching (`CUDA_DEVICE_ORDER=PCI_BUS_ID`), Stock NVIDIA `615.71.09`, comparing `llama-bench` (`-ngl 99 -fa 1`; `-sm layer` for multi-GPU since `-sm row` is unsupported on this architecture) against `llm.asm` `qwen35` (`ARCH=sm80`, `508 KiB` static ELF):
+Measured on `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`) on a dual AMD EPYC 7302 8x GA100 (`640 GiB`, `984 SMs`, 2x native flashed A100 80GB PCIe + 6x CMP 170HX 80GB) chassis with exact PCI device matching (`CUDA_DEVICE_ORDER=PCI_BUS_ID`), Stock NVIDIA `615.71.09`, comparing `llama-bench` (`-ngl 99 -fa 1`; `-sm layer` for multi-GPU since `-sm row` is unsupported on this architecture) against `llm.asm` `qwen35` (`ARCH=sm80`, `539 KiB` static ELF):
 
 | Configuration | `pp128` | `pp512` | `tg64` | `tg128` | Decode vs `llama-bench` |
 |---|---:|---:|---:|---:|---:|
@@ -47,21 +47,21 @@ Measured on `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`) on a dual AMD EPYC 7302 
 | `llm.asm` TP1 CMP 170HX 80GB (stock) | `2,907.4` | `6,526.6` | `329.7` | `327.7` | **`2.05x`** |
 | `llm.asm` TP1 CMP 170HX 80GB (`+250` GPC VF OC) | **`3,970.1`** | **`7,905.5`** | **`356.4`** | **`353.0`** | **`2.22x`** |
 | `llm.asm` TP1 CMP 170HX 48GB (`nvidia_rs.ko` `gsp_abi=580`, `1140 / 1215 MHz`) | - | `5,251.3` | - | `285.5` | **`1.87x`** |
-| `llm.asm` TP2 A100 (NUMA0, FP32 wire) | `2,535.6` | `3,817.8` | `330.6` | `325.3` | **`2.16x`** |
-| `llm.asm` TP2 A100 (NUMA0, `--ar-bf16`) | `2,543.4` | `3,698.7` | **`349.6`** | **`342.3`** | **`2.29x`** |
-| `llm.asm` TP2 CMP PHB (NUMA1, FP32 wire) | `2,602.8` | `4,452.5` | `351.0` | `345.8` | - |
-| `llm.asm` TP2 CMP PHB (NUMA1, `--ar-bf16`) | `2,583.7` | `4,240.5` | `344.9` | **`359.0`** | - |
-| `llm.asm` TP2 CMP PHB (NUMA1, `--p2p --ar-bf16`) | `2,824.9` | `4,559.2` | `336.0` | `349.6` | - |
-| **`llm.asm` TP2 CMP PHB (NUMA1, `--ar-bf16`, `+250` GPC VF OC)** | **`3,219.6`** | **`5,118.5`** | **`402.2`** | **`395.4`** | **`2.63x`** |
-| `llm.asm` TP2 Mixed PHB (1x A100 + 1x CMP, `--ar-bf16`) | `2,248.7` | `3,292.3` | **`351.1`** | `343.5` | - |
-| `llm.asm` TP4 CMP (NUMA1, FP32 wire) | `2,053.0` | `2,650.4` | `357.6` | `352.3` | **`2.79x`** |
-| **`llm.asm` TP4 CMP (NUMA1, `--ar-bf16`)** | `2,053.1` | `2,648.7` | **`381.7`** | **`374.7`** | **`2.98x`** |
-| `llm.asm` TP4 Mixed Socket 0 (2x A100 + 2x CMP, `--ar-bf16`) | `2,078.8` | `2,731.4` | **`368.1`** | `360.2` | - |
-| `llm.asm` TP4 Cross-NUMA Top-SM (2x A100 + 2x CMP, `504 SMs`, `--ar-bf16`) | `2,137.4` | `2,709.1` | `351.1` | `344.4` | - |
-| `llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, FP32 wire) | `738.2` | `764.3` | `283.7` | `279.0` | **`2.17x`** |
-| **`llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, `--ar-bf16`)** | `705.5` | `713.8` | **`303.1`** | **`297.7`** | **`2.32x`** |
+| `llm.asm` TP2 A100 (auto-NUMA sysmem, FP32) | `2,586.5` | `3,682.2` | `330.3` | `325.6` | **`2.16x`** |
+| `llm.asm` TP2 A100 (auto-NUMA sysmem, `--ar-bf16`) | `3,162.0` | `5,248.8` | `342.7` | `336.6` | **`2.24x`** |
+| `llm.asm` TP2 CMP PHB (auto-NUMA sysmem, `--ar-bf16`) | `3,147.9` | `5,921.2` | `357.9` | `354.3` | - |
+| `llm.asm` TP2 CMP PHB (Push-Only `--p2p`, FP32) | `3,127.3` | `5,899.1` | **`383.5`** | `379.4` | **`2.51x`** |
+| **`llm.asm` TP2 CMP PHB (Push-Only `--p2p --ar-bf16`, stock)** | `3,321.4` | **`6,427.8`** | `376.8` | **`380.0`** | **`2.47x`** |
+| **`llm.asm` TP2 CMP PHB (Push-Only `--p2p --ar-bf16`, `+250` OC)** | **`3,341.0`** | **`6,487.0`** | `373.4` (`407.1` FP32) | **`417.2`** | **`2.70x`** |
+| `llm.asm` TP2 Mixed PHB (1x A100 + 1x CMP, `--ar-bf16`) | `2,889.9` | `4,873.2` | `345.8` | `339.4` | - |
+| `llm.asm` TP4 CMP Socket 1 (Owner-CTA sysmem, FP32) | `2,315.8` | `3,274.4` | `344.5` | `355.7` | **`2.69x`** |
+| **`llm.asm` TP4 CMP Socket 1 (Owner-CTA sysmem, `--ar-bf16`, stock)** | `3,030.8` | **`5,016.7`** | `332.2` | **`367.6`** | **`2.87x`** |
+| **`llm.asm` TP4 CMP Socket 1 (Owner-CTA sysmem, `--ar-bf16`, `+250` OC)** | **`3,078.7`** | **`5,030.7`** | `344.5` | **`403.3`** | **`3.14x`** |
+| `llm.asm` TP4 Mixed Socket 0 (2x A100 + 2x CMP, `--p2p` guard -> sysmem, `--ar-bf16`) | `2,932.4` | **`4,967.8`** | **`359.5`** | `358.8` | **`2.80x`** |
+| `llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, Dual-NUMA Hier, FP32) | `2,033.7` | `2,780.6` | `292.7` | `290.9` | **`2.24x`** |
+| **`llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, Dual-NUMA Hier, `--ar-bf16`)** | **`2,894.6`** | **`4,586.9`** | `294.5` | **`300.2`** | **`2.30x`** |
 
-All speeds in `tok/s`. Greedy parity verified on silicon with zero Xids (`TP2 == TP4` character-for-character identical across 48 generated tokens; exact top-1 `argmax` match across TP2, TP4, and TP8 on both prefill and decode).
+All speeds in `tok/s` with zero `numactl` wrappers required. Strict parity verified across all 11 multi-GPU configurations on silicon with zero Xids (`32/32` exact greedy tokens matching TP1 A100; decode RMSE `0.024-0.033`, prefill RMSE `0.007-0.041`, and bit-for-bit identical logits between coherent sysmem and Push-Only BAR1 P2P Mesh). Note on topology selection: on same-root-complex `PHB` pairs (`6,7`), Push-Only `--p2p` leads both prefill (`6,427.8` vs `5,921.2 tok/s`, beating single-GPU CMP `5,423.6 tok/s`) and decode (`383.5` vs `357.9 tok/s`); on AMD EPYC `NODE`/`SYS` quads and octets, auto-NUMA coherent sysmem leads prefill (`5,016.7` TP4, `4,586.9` TP8) because cross-root-complex PCIe P2P writes throttle on EPYC Infinity Fabric.
 
 ---
 
