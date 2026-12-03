@@ -1,17 +1,116 @@
 <div align="center">
 
-# llm.asm
+# llm-asm-ga100
 
-**AI where it doesn't belong: bare metal, Ring `-1` hypervisors, and Linux kernel eBPF.**  
-*Zero libc. Zero runtime dependencies. Tens of kilobytes.*
+**Pure x86-64 NASM + hand-assembled NVIDIA Ampere GA100 (`SM80`) & GA10x (`SM86`) multi-GPU SASS LLM inference engine.**  
+*Zero `libcuda.so`. Zero `cuBLAS`. Zero `NCCL`. Zero `libc`. `508 KiB` static ELF running `Qwen3.5-35B-A3B` at `302` to `356 tok/s` single-GPU and up to `402.2 tok/s` (TP2), `381.7 tok/s` (TP4, `2.98x` CUDA `llama.cpp`), and `303.1 tok/s` (TP8, `640 GiB`) on A100 80GB PCIe and CMP 170HX.*
 
-[Projects](#projects) · [Benchmarks](#benchmarks) · [Proof](#proof) · [Quick Start](#quick-start) · [Ecosystem](#ecosystem) · [Contributing](#contributing) · [MIT License](LICENSE)
+[Quick Start](#quick-build--run-archsm80) · [Multi-GPU Benchmarks](#single-gpu--multi-gpu-benchmarks) · [8-Card P2P, NCCL & A100 ECC](#8-card-ga100-640-gib-p2p-nccl--flashed-a100-ecc--oc) · [Porting Guide](00-engine/PORTING_GA100.md) · [Upstream PR #109](https://github.com/alesha-pro/llm.asm/pull/109) · [MIT License](LICENSE)
+
+<a href="https://isaacmaple.com/"><img src="https://cmp.wiki/shared/im-mark.svg" width="20" height="20" alt="" align="top"></a> GA100 (`SM80`) port by [Isaac Maple](https://isaacmaple.com/)
 
 </div>
 
 ---
 
-## Projects
+## GA100 (`SM80`, A100 & CMP 170HX) Single-GPU & Multi-GPU Engine
+
+This repository extends [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm) with native **NVIDIA Ampere GA100 (`SM80`, `NVC6C0_QMDV02_04`)** Linux-static single-GPU and multi-GPU Tensor Parallel (`TP2` / `TP4` / `TP8`) + Expert Parallel (`EP`) support across the `00-engine` stack (`qwen35-moe`, `dense`, `multi-arch`, `runtime/http-server`, and `tools/sass-toolchain`):
+
+- **Unified R615 / R580 NVRM runtime ABI:** One `ARCH=sm80` binary probes R610/R615 (`376 B`) channel allocation first and falls back to R580/R595 (`368 B`) on status `0x1f`/`0x20`, running unmodified on both Stock NVIDIA `615.71.09` and the open-source Rust driver [`nvdriver-ga100-cmp`](https://github.com/darkmaniac7/nvdriver-ga100-cmp) (`nvidia_rs.ko`, `gsp_abi=580` or `615`).
+- **Single-GPU `SM80` SASS & fused decode kernels (`0.000000e+00` bit-exact logit parity across all `248,320` logits):**
+  - `SM80_ZERO_I2F`: pure-ALU IEEE-754 magic-bias `IADD3 +0x4b400000` + `FADD -0xcb400000` replacing variable-latency XU `I2F` in `EMIT_IMMA64x128_ACC8` and `EMIT_Q4K_DP4A_COMPUTE`.
+  - `GA100_DELTA_1W`: 1-warp/CTA (`block_x=32`) `k_delta128_prefill` eliminating tail waves across 108 to 128 SM GA100 GPUs.
+  - `GA100_Q8_PIPE`: 2-stage software-pipelined `k_gemv_q8_dp4a` (~`1,500 GB/s` effective HBM2e).
+  - `GA100_FUSE_DECODE`: eliminates `160` dependent QMD launches per decode token on 40-layer MoE models.
+- **Multi-GPU `TP2` / `TP4` / `TP8` Turbo-v2 (`508 KiB` static ELF, zero `NCCL`, zero `libcuda.so`):**
+  - **32-CTA multi-SM pipelined prefill AllReduce (`k_allreduce_prefill_sm80`):** independent per-CTA coherent sysmem flag lines with `STG.E.128.STRONG.SYS` and `WARPSYNC 0xffffffff`.
+  - **Fused 1-shot decode `AllReduce + Residual + RMSNorm + Q8_1 Quant` (`k_allreduce_norm_quant256_sm80`):** eliminates `80` QMDs/tok, `CCTL.IVALL`, and redundant local HBM re-reads. Default FP32 wire preserves strict lossless parity (`argmax` exact across TP2/TP4/TP8); opt-in `--ar-bf16` halves wire payloads to `4 KiB` using pure-ALU `PRMT` BF16 packing.
+  - **Fused TP MoE (`k_moe_gate_up_dp4a_topk_tp` + `k_moe_down_q5k_shared512_tp`):** Warp-0 top-8 + softmax + slot slicing (`-80` QMDs/tok) and Rank-0 shared-expert fusion (`-40` QMDs/tok), totaling **`-200` QMDs/tok eliminated** across 40 layers.
+  - **Universal coherent sysmem + optional `--p2p` BAR1 push-mesh:** NUMA-local coherent sysmem works across homogeneous A100, homogeneous CMP 170HX, and mixed A100+CMP topologies (including cross-NUMA 8-GPU `640 GiB`), with opt-in `--p2p` for homogeneous PHB pairs.
+- **Per-arch build isolation & zero `SM86` impact:** `ARCH=sm80` builds into `build-sm80/` while default `ARCH=sm86` builds into `build/`, keeping default SM86 `.text`/`.rodata`/`.data` sections byte-for-byte identical to upstream.
+
+---
+
+### Single-GPU & Multi-GPU Benchmarks
+
+Measured on `Qwen3.5-35B-A3B-Q4_K_M.gguf` (`20.49 GiB`) on a dual AMD EPYC 7302 8x GA100 (`640 GiB`, `984 SMs`, 2x native flashed A100 80GB PCIe + 6x CMP 170HX 80GB) chassis with exact PCI device matching (`CUDA_DEVICE_ORDER=PCI_BUS_ID`), Stock NVIDIA `615.71.09`, comparing `llama-bench` (`-ngl 99 -fa 1`; `-sm layer` for multi-GPU since `-sm row` is unsupported on this architecture) against `llm.asm` `qwen35` (`ARCH=sm80`, `508 KiB` static ELF):
+
+| Configuration | `pp128` | `pp512` | `tg64` | `tg128` | Decode vs `llama-bench` |
+|---|---:|---:|---:|---:|---:|
+| **`llama-bench` TP1 A100 80GB PCIe** (`128 SMs`, stock `1410 / 1512 MHz`) | `3,188.6` | `5,757.5` | `154.1` | `154.9` | `1.00x` |
+| **`llama-bench` TP1 CMP 170HX 80GB** (`126 SMs`, stock `1695 / 1728 MHz`) | `3,201.0` | `5,712.1` | `160.9` | `163.3` | `1.00x` |
+| **`llama-bench` TP2 A100 (`-sm layer`)** | `3,095.9` | `5,568.0` | `152.7` | `154.6` | `1.00x` |
+| **`llama-bench` TP4 CMP (`-sm layer`)** | - | `4,459.0` | `128.3` | - | `1.00x` |
+| **`llama-bench` TP8 ALL 8 (`640 GiB`, `-sm layer`)** | - | `4,537.0` | `130.5` | - | `1.00x` |
+| `llm.asm` TP1 A100 80GB PCIe (stock) | `3,527.7` | `7,316.6` | `302.8` | `298.1` | **`1.96x`** |
+| `llm.asm` TP1 CMP 170HX 80GB (stock) | `2,907.4` | `6,526.6` | `329.7` | `327.7` | **`2.05x`** |
+| `llm.asm` TP1 CMP 170HX 80GB (`+250` GPC VF OC) | **`3,970.1`** | **`7,905.5`** | **`356.4`** | **`353.0`** | **`2.22x`** |
+| `llm.asm` TP1 CMP 170HX 48GB (`nvidia_rs.ko` `gsp_abi=580`, `1140 / 1215 MHz`) | - | `5,251.3` | - | `285.5` | **`1.87x`** |
+| `llm.asm` TP2 A100 (NUMA0, FP32 wire) | `2,535.6` | `3,817.8` | `330.6` | `325.3` | **`2.16x`** |
+| `llm.asm` TP2 A100 (NUMA0, `--ar-bf16`) | `2,543.4` | `3,698.7` | **`349.6`** | **`342.3`** | **`2.29x`** |
+| `llm.asm` TP2 CMP PHB (NUMA1, FP32 wire) | `2,602.8` | `4,452.5` | `351.0` | `345.8` | - |
+| `llm.asm` TP2 CMP PHB (NUMA1, `--ar-bf16`) | `2,583.7` | `4,240.5` | `344.9` | **`359.0`** | - |
+| `llm.asm` TP2 CMP PHB (NUMA1, `--p2p --ar-bf16`) | `2,824.9` | `4,559.2` | `336.0` | `349.6` | - |
+| **`llm.asm` TP2 CMP PHB (NUMA1, `--ar-bf16`, `+250` GPC VF OC)** | **`3,219.6`** | **`5,118.5`** | **`402.2`** | **`395.4`** | **`2.63x`** |
+| `llm.asm` TP2 Mixed PHB (1x A100 + 1x CMP, `--ar-bf16`) | `2,248.7` | `3,292.3` | **`351.1`** | `343.5` | - |
+| `llm.asm` TP4 CMP (NUMA1, FP32 wire) | `2,053.0` | `2,650.4` | `357.6` | `352.3` | **`2.79x`** |
+| **`llm.asm` TP4 CMP (NUMA1, `--ar-bf16`)** | `2,053.1` | `2,648.7` | **`381.7`** | **`374.7`** | **`2.98x`** |
+| `llm.asm` TP4 Mixed Socket 0 (2x A100 + 2x CMP, `--ar-bf16`) | `2,078.8` | `2,731.4` | **`368.1`** | `360.2` | - |
+| `llm.asm` TP4 Cross-NUMA Top-SM (2x A100 + 2x CMP, `504 SMs`, `--ar-bf16`) | `2,137.4` | `2,709.1` | `351.1` | `344.4` | - |
+| `llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, FP32 wire) | `738.2` | `764.3` | `283.7` | `279.0` | **`2.17x`** |
+| **`llm.asm` TP8 ALL 8 (`640 GiB`, `984 SMs`, `--ar-bf16`)** | `705.5` | `713.8` | **`303.1`** | **`297.7`** | **`2.32x`** |
+
+All speeds in `tok/s`. Greedy parity verified on silicon with zero Xids (`TP2 == TP4` character-for-character identical across 48 generated tokens; exact top-1 `argmax` match across TP2, TP4, and TP8 on both prefill and decode).
+
+---
+
+### 8-Card GA100 (`640 GiB`) P2P, NCCL & Flashed A100 ECC / OC
+
+Measured across the 8-GPU GA100 PCIe Gen4 x16 chassis (2x native flashed A100 80GB PCIe with `128`/`124` SMs + 6x CMP 170HX 80GB):
+
+- **Native Flashed A100 80GB PCIe Hardware ECC & MIG:** BAR0 registers confirm `OPT_ECC_EN (0x820228) = 0x1`, `OPT_SS_DP (0x820224) = 0x0`, and `FBPA_BCAST ECC_CTRL (0x9a0470) = 0x41` active across all `12/12` FBPAs, `79.28 GiB` CUDA usable VRAM, `128 GiB` BAR1, and 8-slice MIG (`1g.10gb` x8, `5 NVDEC`, `1 NVJPG`, `1 OFA`). Simultaneous 6-pattern verify across both A100s checked **`1,824 GiB` (`1.78 TiB`)** at `1,446 GB/s/card` with **`0` mismatches and `0/0` volatile & aggregate ECC errors**.
+- **A100 Stock vs CMP 170HX OC (`8192^3` cuBLAS GEMMs + 2 GiB STREAM Triad, `300 W` PL):**
+  - **A100 80GB PCIe (`128 SMs`, stock `1410 / 1512 MHz`):** `1,691.3 GB/s` STREAM, `22.82 TF` FP64-TC (`+17%` vs 108-SM retail A100), **`150.89 TF`** TF32, **`274.91 TF`** FP16, **`324.69 TF`** BF16, **`467.50 TOPS`** INT8 (`219-243 W`).
+  - **CMP 170HX 80GB (`126 SMs`, stock / `+300` GPC VF OC):** **`2,007.1 GB/s`** stock STREAM (`1728 MHz` HBM2e, `+19%` higher bandwidth than stock A100), `22.18 -> 25.47 TF` FP64-TC, `118.61 -> 124.42 TF` TF32, `220.60 -> 235.59 TF` FP16, `266.18 -> 294.81 TF` BF16, `373.98 -> 391.71 TOPS` INT8 (EDPp-clamped at `~185-191 W`). Stock A100 VBIOS locks NVML VF offsets to `[0..0]` yet beats `+300 MHz` OC CMP by `+10%` to `+21%` on Tensor Core GEMMs, while CMP wins HBM-bound single-token decode.
+- **8x8 CUDA P2P & NCCL Collective Topology:**
+  - `CMP <-> CMP` PHB pairs hit **`47.71 GB/s`** bidirectional P2P (`24.12 GB/s` unidirectional); `A100 <-> A100` hits **`39.10 GB/s`** bidirectional (`26.39 GB/s` unidirectional).
+  - Homogeneous CMP NCCL P2P AllReduce (`256 MiB`) sustains **`10.99 GB/s`** (TP2 PHB), **`10.97 GB/s`** (TP4 NUMA1, `2.43x` vs SHM `4.52 GB/s`), and **`10.97 GB/s`** (TP6 cross-NUMA `480 GiB`).
+  - **Mixed-chassis BAR1 rule:** Direct `CMP (64 GiB BAR1) -> A100 (128 GiB BAR1)` P2P drops 40x to `0.68 GB/s` and sustained SM push triggers GSP timeout (`Xid 119`). Use `NCCL_P2P_DISABLE=1` / coherent sysmem for mixed A100+CMP groups (which `llm.asm` defaults to automatically).
+- **Direct Wire AllReduce Latency (`80` AllReduces/tok):** NUMA-local `4 KiB` coherent sysmem achieves **`5.88 us`** (TP2 A100, `0.47 ms/tok`), **`7.24 us`** (TP2 CMP PHB vs `6.33 us` BAR1 push-mesh), **`9.72 us`** (TP4 CMP vs `9.23 us` push-mesh, `0.78 ms/tok`), and **`16.14 us`** (TP8 all 8 cards, `1.29 ms/tok`).
+
+---
+
+### Quick Build & Run (`ARCH=sm80`)
+
+```sh
+# Full GA100 (SM80) engine suite (qwen35, asm-llm-gpu, multi-arch, asm-llm-server)
+make -C 00-engine TARGET=nvidia-ga100 bin/qwen35 bin/asm-llm-gpu bin/multi-arch bin/asm-llm-server
+
+# Qwen3.5 MoE engine (508 KiB static ELF) + SM80 SASS verification
+make -C 00-engine/kernels/sm86/qwen35-moe ARCH=sm80 all verify
+
+# Hardware smoke checks (single-GPU and multi-GPU)
+make -C 00-engine/kernels/sm86/qwen35-moe ARCH=sm80 smoke_sm80
+./00-engine/kernels/sm86/qwen35-moe/build-sm80/smoke_sm80 0
+./00-engine/kernels/sm86/qwen35-moe/build-sm80/smoke_tp_sm80 0,1
+
+# Single-GPU benchmark (GPU index in PCI BDF order)
+./00-engine/kernels/sm86/qwen35-moe/build-sm80/qwen35 -m Qwen3.5-35B-A3B-Q4_K_M.gguf --gpu 0 --bench
+
+# Multi-GPU TP2 / TP4 / TP8 (pin numactl to the local socket for TP2/TP4)
+numactl --cpunodebind=0 --membind=0 ./00-engine/kernels/sm86/qwen35-moe/build-sm80/qwen35   -m Qwen3.5-35B-A3B-Q4_K_M.gguf --gpus 0,1 --ar-bf16 --bench
+
+numactl --cpunodebind=1 --membind=1 ./00-engine/kernels/sm86/qwen35-moe/build-sm80/qwen35   -m Qwen3.5-35B-A3B-Q4_K_M.gguf --gpus 4,5,6,7 --ar-bf16 --bench
+
+./00-engine/kernels/sm86/qwen35-moe/build-sm80/qwen35   -m Qwen3.5-35B-A3B-Q4_K_M.gguf --gpus 0,1,2,3,4,5,6,7 --ar-bf16 --bench
+```
+
+See [00-engine/PORTING_GA100.md](00-engine/PORTING_GA100.md) for the complete `QMDV02_04` register layout, NVRM ABI notes, and verification details.
+
+---
+
+## Upstream `llm.asm` Projects
 
 | Phase | Target | Size | Stack | Headline Result |
 |---|---|---:|---|---|
